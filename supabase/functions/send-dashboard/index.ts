@@ -1,6 +1,6 @@
 // Supabase Edge Function: send-dashboard
-// Receives a dashboard XLSX (base64) from the admin page, verifies the admin
-// PIN, and emails it via SMTP (Gmail). Secrets required:
+// Receives a dashboard XLSX (and optional PDF) in base64 from the admin page,
+// verifies the admin PIN, and emails them via SMTP (Gmail). Secrets required:
 //   SB_URL, SB_SERVICE_KEY, SMTP_HOST, SMTP_USER, SMTP_PASS
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { SMTPClient } from "https://deno.land/x/denomailer@1.6.0/mod.ts";
@@ -23,7 +23,7 @@ serve(async (req) => {
   if (req.method !== "POST") return json({ ok: false, msg: "POST only" }, 405);
 
   try {
-    const { pin, to, month, filename, file_base64 } = await req.json();
+    const { pin, to, month, filename, file_base64, pdf_filename, pdf_base64 } = await req.json();
 
     if (!pin || !to || !month || !filename || !file_base64) {
       return json({ ok: false, msg: "Missing fields" }, 400);
@@ -31,7 +31,8 @@ serve(async (req) => {
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) {
       return json({ ok: false, msg: "Invalid email address" }, 400);
     }
-    if (file_base64.length > 15 * 1024 * 1024) {
+    const totalLen = file_base64.length + (typeof pdf_base64 === "string" ? pdf_base64.length : 0);
+    if (totalLen > 20 * 1024 * 1024) {
       return json({ ok: false, msg: "File too large" }, 400);
     }
 
@@ -55,20 +56,32 @@ serve(async (req) => {
       },
     });
 
+    const attachments = [
+      {
+        filename,
+        contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        encoding: "base64" as const,
+        content: file_base64,
+      },
+    ];
+    const hasPdf = Boolean(pdf_filename && pdf_base64);
+    if (hasPdf) {
+      attachments.push({
+        filename: pdf_filename,
+        contentType: "application/pdf",
+        encoding: "base64" as const,
+        content: pdf_base64,
+      });
+    }
+
+    const formatNote = hasPdf ? " (Excel & PDF)" : "";
     await client.send({
       from: smtpUser,
       to,
       subject: `Attendance Dashboard - ${month}`,
-      content: `Please find attached the attendance dashboard for ${month}.`,
-      html: `<p>Please find attached the attendance dashboard for ${month}.</p>`,
-      attachments: [
-        {
-          filename,
-          contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          encoding: "base64",
-          content: file_base64,
-        },
-      ],
+      content: `Please find attached the attendance dashboard${formatNote} for ${month}.`,
+      html: `<p>Please find attached the attendance dashboard${formatNote} for ${month}.</p>`,
+      attachments,
     });
     await client.close();
 
