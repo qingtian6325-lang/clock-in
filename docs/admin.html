@@ -560,10 +560,12 @@
           <option value="all">Include Inactive employees</option>
         </select>
       </div>
-      <div class="row2" style="margin-top:8px">
-        <button class="btn-blue" onclick="exportDashboard()">⬇ Export Dashboard (Excel)</button>
+      <button class="btn-blue" style="margin-top:8px" onclick="exportDashboard('both')">⬇ Download Dashboard (Excel + PDF)</button>
+      <div style="display:flex;gap:10px;margin-top:8px">
+        <button type="button" class="mini-btn" style="flex:1;padding:11px 12px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;font-size:14px" onclick="exportDashboard('xlsx')">📊 Excel Only</button>
+        <button type="button" class="mini-btn" style="flex:1;padding:11px 12px;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;font-size:14px" onclick="exportDashboard('pdf')">📄 PDF Only</button>
       </div>
-      <label style="margin-top:12px">Email dashboard to</label>
+      <label style="margin-top:12px">Email dashboard to (Excel + PDF)</label>
       <div class="row2">
         <input type="email" id="dashEmail" placeholder="name@company.com" autocomplete="off">
         <button onclick="sendDashboard()">✉ Send</button>
@@ -1579,15 +1581,20 @@ function buildDashboardData(records, year, month, includeInactive) {
   return targetEmps.map(e => {
     const info = perEmp[e.staff_id];
     const cells = [];
+    let days_present = 0, total_wh = 0, total_ot = 0;
     for (let day = 1; day <= daysInMonth; day++) {
       const d = info.days[day];
       const cell = { in: 'NA', out: 'NA', wh: 'NA', ot: 'NA' };
       if (d && d.in) {
+        days_present++;
         cell.in = fmtTime12(d.in);
         if (d.out && d.out > d.in) {
           cell.out = fmtTime12(d.out);
           const hrs = calcHours(d.in, d.out, d.out_note);
-          if (hrs) { cell.wh = hrs.wh; cell.ot = hrs.ot; }
+          if (hrs) {
+            cell.wh = hrs.wh; cell.ot = hrs.ot;
+            total_wh += hrs.wh; total_ot += hrs.ot;
+          }
         }
       }
       cells.push(cell);
@@ -1595,7 +1602,10 @@ function buildDashboardData(records, year, month, includeInactive) {
     return {
       staff_id: e.staff_id, name: e.active ? e.name : e.name + ' (inactive)',
       labor_type: e.labor_type || '',
-      cells: cells
+      cells: cells,
+      days_present: days_present,
+      total_wh: Math.round(total_wh * 10) / 10,
+      total_ot: Math.round(total_ot * 10) / 10
     };
   });
 }
@@ -1607,7 +1617,23 @@ async function buildDashboardXlsx(rows, year, month) {
     new Date(year, month - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
 
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('Dashboard');
+  const ws = wb.addWorksheet('Dashboard', {
+    pageSetup: {
+      paperSize: 9,              // A4
+      orientation: 'landscape',
+      horizontalDpi: 300,        // override ExcelJS default 4294967295
+      verticalDpi: 300,
+      fitToPage: true,
+      fitToWidth: Math.max(1, Math.ceil(daysInMonth / 6)),
+      fitToHeight: 0,
+      printTitlesColumn: 'A:C',
+      printTitlesRow: '1:3',
+      margins: { left: 0.25, right: 0.25, top: 0.35, bottom: 0.35, header: 0.15, footer: 0.2 }
+    },
+    headerFooter: {
+      oddFooter: '&RPage &P of &N'
+    }
+  });
   ws.views = [{ state: 'frozen', xSplit: 3, ySplit: 3 }];
 
   const thin = { style: 'thin', color: { argb: 'FFB0B0B0' } };
@@ -1616,21 +1642,29 @@ async function buildDashboardXlsx(rows, year, month) {
   const hdrFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
   const hdrFont = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
   const subFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E2F3' } };
-  const subFont = { bold: true, size: 10 };
+  const subFont = { bold: true, color: { argb: 'FF0F172A' }, size: 9.5 };
+  const zebraFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+  const naFont = { color: { argb: 'FF94A3B8' }, size: 10 };
+  const dataFont = { color: { argb: 'FF0F172A' }, size: 10 };
+  const otFont = { bold: true, color: { argb: 'FF1D4ED8' }, size: 10 };
 
-  // title
-  ws.mergeCells(1, 1, 1, ncols);
+  // Row 1: Title merged strictly within A1:C1 so it repeats cleanly with printTitlesColumn A:C
+  ws.mergeCells(1, 1, 1, 3);
   const t = ws.getCell(1, 1);
   t.value = title;
-  t.font = { bold: true, size: 14 };
-  t.alignment = { horizontal: 'center', vertical: 'center' };
-  ws.getRow(1).height = 30;
+  t.font = { bold: true, size: 13, color: { argb: 'FF1F4E79' } };
+  t.alignment = { horizontal: 'left', vertical: 'center' };
+  ws.getRow(1).height = 28;
 
-  // headers
-  ['DL/IDL', 'Staff ID', 'Name'].forEach((h, i) => {
-    const c = ws.getCell(2, i + 1);
+  // Row 2-3: Fixed left headers merged vertically (A2:A3, B2:B3, C2:C3)
+  ['DL/IDL', 'ID', 'Name'].forEach((h, i) => {
+    const col = i + 1;
+    ws.mergeCells(2, col, 3, col);
+    const c = ws.getCell(2, col);
     c.value = h; c.font = hdrFont; c.fill = hdrFill; c.alignment = center;
   });
+
+  // Row 2: Daily date headers (merged 4 cols per day)
   for (let d = 0; d < daysInMonth; d++) {
     const col = 4 + d * 4;
     ws.mergeCells(2, col, 2, col + 3);
@@ -1640,22 +1674,27 @@ async function buildDashboardXlsx(rows, year, month) {
   }
   ws.getRow(2).height = 22;
 
-  // sub-headers: In | Out | WH | OT per day
+  // Row 3: Sub-headers per day
+  const daySubHeaders = ['Clock In Time', 'Clock Out Time', 'Working Hours', 'OT'];
   for (let d = 0; d < daysInMonth; d++) {
     const col = 4 + d * 4;
-    ['In', 'Out', 'WH', 'OT'].forEach((h, j) => {
+    daySubHeaders.forEach((h, j) => {
       const c = ws.getCell(3, col + j);
       c.value = h; c.font = subFont; c.fill = subFill; c.alignment = center;
     });
   }
-  ws.getRow(3).height = 18;
+  ws.getRow(3).height = 28;
 
-  // data rows: [in][out][wh][ot] per day
+  // Data rows: [Clock In Time][Clock Out Time][Working Hours][OT] per day
   rows.forEach((r, ri) => {
     const rowIdx = 4 + ri;
+    const isAlt = ri % 2 === 1;
     [r.labor_type || 'NA', r.staff_id, r.name].forEach((v, i) => {
       const c = ws.getCell(rowIdx, i + 1);
-      c.value = v; c.alignment = center;
+      c.value = v;
+      c.font = v === 'NA' ? naFont : dataFont;
+      c.alignment = i === 2 ? { horizontal: 'left', vertical: 'center', wrapText: true } : center;
+      if (isAlt) c.fill = zebraFill;
     });
     r.cells.forEach((cell, d) => {
       const col = 4 + d * 4;
@@ -1663,23 +1702,27 @@ async function buildDashboardXlsx(rows, year, month) {
       const vals = hasIn ? [cell.in, cell.out, cell.wh, cell.ot] : ['NA', 'NA', 'NA', 'NA'];
       vals.forEach((v, j) => {
         const c = ws.getCell(rowIdx, col + j);
-        c.value = v; c.alignment = center;
+        c.value = v;
+        c.alignment = center;
+        c.font = v === 'NA' ? naFont : (j === 3 && typeof v === 'number' && v > 0 ? otFont : dataFont);
+        if (isAlt) c.fill = zebraFill;
       });
     });
+    ws.getRow(rowIdx).height = (r.name && r.name.length > 24) ? 28 : 20;
   });
 
-  // borders on every cell
+  // Borders on table cells (rows 2..lastRow)
   const lastRow = 3 + rows.length;
-  for (let rr = 1; rr <= lastRow; rr++)
+  for (let rr = 2; rr <= lastRow; rr++)
     for (let cc = 1; cc <= ncols; cc++)
       ws.getCell(rr, cc).border = border;
 
-  // widths
+  // Column widths
   ws.getColumn(1).width = 10;
   ws.getColumn(2).width = 14;
-  ws.getColumn(3).width = 22;
+  ws.getColumn(3).width = 26;
   for (let d = 0; d < daysInMonth; d++)
-    [14, 14, 10, 10].forEach((w, j) => { ws.getColumn(4 + d * 4 + j).width = w; });
+    [14, 14, 12, 8].forEach((w, j) => { ws.getColumn(4 + d * 4 + j).width = w; });
 
   const buf = await wb.xlsx.writeBuffer();
   const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
@@ -1687,8 +1730,373 @@ async function buildDashboardXlsx(rows, year, month) {
   return { blob, filename };
 }
 
-async function writeDashboardXlsx(rows, year, month) {
-  const { blob, filename } = await buildDashboardXlsx(rows, year, month);
+// ---- Built-in zero-dependency A4 Landscape PDF generator (PDF 1.4) ----
+// Standard Helvetica / Helvetica-Bold AFM widths (1/1000 em) for ASCII 32..126
+const PDF_W_REG = [
+  278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,
+  556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
+  1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,
+  667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
+  333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,
+  556,556,333,500,278,556,500,722,500,500,500,334,260,334,584
+];
+const PDF_W_BLD = [
+  278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,
+  556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,
+  975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,
+  667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,
+  333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,
+  611,611,389,556,333,611,556,778,556,556,500,389,280,389,584
+];
+
+function pdfClean(str) {
+  return String(str == null ? '' : str)
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[^\x20-\x7E]/g, '?');
+}
+function pdfEsc(str) {
+  return pdfClean(str)
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+function pdfTextWidth(str, size, bold) {
+  const s = pdfClean(str);
+  const tbl = bold ? PDF_W_BLD : PDF_W_REG;
+  let w = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    w += (code >= 32 && code <= 126) ? tbl[code - 32] : 556;
+  }
+  return (w * size) / 1000;
+}
+function pdfWrap(str, maxW, size, bold, maxLines) {
+  const s = pdfClean(str).trim();
+  if (!s) return [''];
+  if (pdfTextWidth(s, size, bold) <= maxW) return [s];
+  const words = s.split(/\s+/);
+  const lines = [];
+  let cur = '';
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    const test = cur ? cur + ' ' + word : word;
+    if (pdfTextWidth(test, size, bold) <= maxW) {
+      cur = test;
+    } else {
+      if (cur) lines.push(cur);
+      cur = word;
+    }
+  }
+  if (cur) lines.push(cur);
+  if (maxLines && lines.length > maxLines) {
+    const kept = lines.slice(0, maxLines);
+    let last = kept[maxLines - 1];
+    while (last.length > 1 && pdfTextWidth(last + '...', size, bold) > maxW) {
+      last = last.slice(0, -1);
+    }
+    kept[maxLines - 1] = last + '...';
+    return kept;
+  }
+  return lines.map(line => {
+    if (pdfTextWidth(line, size, bold) <= maxW) return line;
+    let t = line;
+    while (t.length > 1 && pdfTextWidth(t + '...', size, bold) > maxW) t = t.slice(0, -1);
+    return t + '...';
+  });
+}
+
+function buildDashboardPdf(rows, year, month) {
+  const PW = 841.89, PH = 595.28; // A4 Landscape (pt)
+  const ML = 20, MR = 20, MT = 22, MB = 22;
+  const USABLE_W = PW - ML - MR; // 801.89
+  const FOOTER_H = 16;
+  const MAX_Y = PH - MB - FOOTER_H;
+
+  const daysInMonth = rows.length ? rows[0].cells.length : new Date(year, month, 0).getDate();
+  const title = 'Attendance Dashboard - ' +
+    new Date(year, month - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  const nowMyt = new Date(Date.now() + 8 * 3600 * 1000);
+  const p2 = n => String(n).padStart(2, '0');
+  const genStamp = 'Generated: ' + nowMyt.getUTCFullYear() + '-' + p2(nowMyt.getUTCMonth() + 1) + '-' +
+    p2(nowMyt.getUTCDate()) + ' ' + p2(nowMyt.getUTCHours()) + ':' + p2(nowMyt.getUTCMinutes()) + ' MYT';
+
+  const C_NAVY = '0.122 0.306 0.475';
+  const C_SUB  = '0.851 0.886 0.953';
+  const C_ZEB  = '0.973 0.980 0.988';
+  const C_WHT  = '1 1 1';
+  const C_DARK = '0.059 0.090 0.165';
+  const C_MUTE = '0.580 0.639 0.722';
+  const C_OT   = '0.114 0.306 0.847';
+  const C_GRID = '0.796 0.835 0.882';
+  const C_SEP  = '0.392 0.455 0.545';
+
+  const f = n => n.toFixed(2);
+  const py = topY => PH - topY;
+  const pages = []; // array of string[] command buffers
+
+  function newPage(subtitle) {
+    const cmds = [];
+    // Title left, subtitle right
+    cmds.push('BT /F2 12 Tf ' + C_NAVY + ' rg ' + f(ML) + ' ' + f(py(MT + 11)) + ' Td (' + pdfEsc(title) + ') Tj ET');
+    if (subtitle) {
+      const sw = pdfTextWidth(subtitle, 9, true);
+      cmds.push('BT /F2 9 Tf ' + C_SEP + ' rg ' + f(PW - MR - sw) + ' ' + f(py(MT + 11)) + ' Td (' + pdfEsc(subtitle) + ') Tj ET');
+    }
+    cmds.push(C_NAVY + ' RG 1 w ' + f(ML) + ' ' + f(py(MT + 17)) + ' m ' + f(PW - MR) + ' ' + f(py(MT + 17)) + ' l S');
+    pages.push(cmds);
+    return cmds;
+  }
+
+  function fillRect(cmds, x, topY, w, h, rgb) {
+    cmds.push(rgb + ' rg ' + f(x) + ' ' + f(PH - topY - h) + ' ' + f(w) + ' ' + f(h) + ' re f');
+  }
+  function strokeRect(cmds, x, topY, w, h, rgb, lw) {
+    cmds.push(rgb + ' RG ' + lw + ' w ' + f(x) + ' ' + f(PH - topY - h) + ' ' + f(w) + ' ' + f(h) + ' re S');
+  }
+  function drawLine(cmds, x1, y1, x2, y2, rgb, lw) {
+    cmds.push(rgb + ' RG ' + lw + ' w ' + f(x1) + ' ' + f(py(y1)) + ' m ' + f(x2) + ' ' + f(py(y2)) + ' l S');
+  }
+  function drawCellText(cmds, lines, x, topY, w, h, size, bold, rgb, align) {
+    const lh = size * 1.25;
+    const capH = 0.718 * size;
+    const blockH = (lines.length - 1) * lh + capH;
+    const midY = PH - topY - h / 2;
+    const firstCapTop = midY + blockH / 2;
+    const font = bold ? '/F2' : '/F1';
+    for (let i = 0; i < lines.length; i++) {
+      const text = lines[i];
+      if (!text) continue;
+      const tw = pdfTextWidth(text, size, bold);
+      let tx = x + (w - tw) / 2;
+      if (align === 'left') tx = x + 4;
+      else if (align === 'right') tx = x + w - tw - 4;
+      const ty = firstCapTop - capH - i * lh;
+      cmds.push('BT ' + font + ' ' + size + ' Tf ' + rgb + ' rg ' + f(tx) + ' ' + f(ty) + ' Td (' + pdfEsc(text) + ') Tj ET');
+    }
+  }
+
+  // ---- Part 1: Monthly Summary Page(s) ----
+  const sumCols = [
+    { label: 'DL/IDL', w: 75, align: 'center' },
+    { label: 'ID', w: 120, align: 'center' },
+    { label: 'Name', w: 286.89, align: 'left' },
+    { label: 'Days Present', w: 100, align: 'center' },
+    { label: 'Total Working Hours', w: 120, align: 'center' },
+    { label: 'Total OT', w: 100, align: 'center' }
+  ];
+  function drawSummaryHeader(cmds, startY) {
+    const hh = 22;
+    fillRect(cmds, ML, startY, USABLE_W, hh, C_NAVY);
+    let cx = ML;
+    sumCols.forEach(col => {
+      drawCellText(cmds, [col.label], cx, startY, col.w, hh, 8.5, true, C_WHT, 'center');
+      strokeRect(cmds, cx, startY, col.w, hh, C_GRID, 0.4);
+      cx += col.w;
+    });
+    return startY + hh;
+  }
+  {
+    let cmds = newPage('Monthly Summary (' + rows.length + ' Employees)');
+    let startY = MT + 24;
+    let y = drawSummaryHeader(cmds, startY);
+    if (!rows.length) {
+      strokeRect(cmds, ML, y, USABLE_W, 24, C_GRID, 0.4);
+      drawCellText(cmds, ['No employee records for this month.'], ML, y, USABLE_W, 24, 9, false, C_MUTE, 'center');
+      y += 24;
+    } else {
+      rows.forEach((r, idx) => {
+        const nameLines = pdfWrap(r.name, sumCols[2].w - 8, 8, false, 2);
+        const rh = nameLines.length > 1 ? 26 : 19;
+        if (y + rh > MAX_Y) {
+          strokeRect(cmds, ML, startY, USABLE_W, y - startY, C_SEP, 0.7);
+          cmds = newPage('Monthly Summary (cont.)');
+          y = drawSummaryHeader(cmds, startY);
+        }
+        if (idx % 2 === 1) fillRect(cmds, ML, y, USABLE_W, rh, C_ZEB);
+        const vals = [
+          r.labor_type || 'NA',
+          r.staff_id || '-',
+          nameLines,
+          String(r.days_present),
+          String(r.total_wh),
+          String(r.total_ot)
+        ];
+        let cx = ML;
+        sumCols.forEach((col, ci) => {
+          const val = vals[ci];
+          const lines = Array.isArray(val) ? val : [val];
+          const isNa = !Array.isArray(val) && val === 'NA';
+          const isOtPos = ci === 5 && r.total_ot > 0;
+          const color = isNa ? C_MUTE : (isOtPos ? C_OT : C_DARK);
+          drawCellText(cmds, lines, cx, y, col.w, rh, 8, isOtPos, color, col.align);
+          strokeRect(cmds, cx, y, col.w, rh, C_GRID, 0.4);
+          cx += col.w;
+        });
+        y += rh;
+      });
+    }
+    strokeRect(cmds, ML, startY, USABLE_W, y - startY, C_SEP, 0.7);
+  }
+
+  // ---- Part 2: Daily Detail Pages (5 days per page, never splitting a day) ----
+  const DAYS_PER_PAGE = 5;
+  const LEFT_W = [30, 54, 97]; // DL/IDL, ID, Name = 181 pt
+  const DAY_W = [41, 41, 26, 16]; // Clock In Time, Clock Out Time, Working Hours, OT = 124 pt/day
+  const DAY_TOTAL_W = 124;
+  const SUB_LABELS = [['Clock In', 'Time'], ['Clock Out', 'Time'], ['Working', 'Hours'], ['OT']];
+  const LEFT_LABELS = ['DL/IDL', 'ID', 'Name'];
+
+  function drawDailyHeader(cmds, startY, dayStart, dayEnd) {
+    const h1 = 17, h2 = 22;
+    const nDays = dayEnd - dayStart + 1;
+    const tableW = 181 + nDays * DAY_TOTAL_W;
+
+    // Left 3 merged headers (span h1 + h2)
+    let cx = ML;
+    LEFT_W.forEach((w, i) => {
+      fillRect(cmds, cx, startY, w, h1 + h2, C_NAVY);
+      drawCellText(cmds, [LEFT_LABELS[i]], cx, startY, w, h1 + h2, 7.5, true, C_WHT, 'center');
+      strokeRect(cmds, cx, startY, w, h1 + h2, C_GRID, 0.4);
+      cx += w;
+    });
+
+    // Day headers + 4 sub-headers
+    for (let d = dayStart; d <= dayEnd; d++) {
+      const dx = cx;
+      fillRect(cmds, dx, startY, DAY_TOTAL_W, h1, C_NAVY);
+      drawCellText(cmds, [d + '-' + MONTH_ABBR[month - 1]], dx, startY, DAY_TOTAL_W, h1, 7.5, true, C_WHT, 'center');
+      strokeRect(cmds, dx, startY, DAY_TOTAL_W, h1, C_GRID, 0.4);
+
+      let sx = dx;
+      DAY_W.forEach((sw, j) => {
+        fillRect(cmds, sx, startY + h1, sw, h2, C_SUB);
+        drawCellText(cmds, SUB_LABELS[j], sx, startY + h1, sw, h2, 5.8, true, C_DARK, 'center');
+        strokeRect(cmds, sx, startY + h1, sw, h2, C_GRID, 0.4);
+        sx += sw;
+      });
+      drawLine(cmds, dx, startY, dx, startY + h1 + h2, C_SEP, 0.8);
+      cx += DAY_TOTAL_W;
+    }
+    strokeRect(cmds, ML, startY, tableW, h1 + h2, C_SEP, 0.7);
+    return startY + h1 + h2;
+  }
+
+  for (let dayStart = 1; dayStart <= daysInMonth; dayStart += DAYS_PER_PAGE) {
+    const dayEnd = Math.min(daysInMonth, dayStart + DAYS_PER_PAGE - 1);
+    const nDays = dayEnd - dayStart + 1;
+    const tableW = 181 + nDays * DAY_TOTAL_W;
+    const rangeLabel = 'Daily Detail: ' + dayStart + '-' + MONTH_ABBR[month - 1] +
+      (dayEnd > dayStart ? ' to ' + dayEnd + '-' + MONTH_ABBR[month - 1] : '');
+
+    let cmds = newPage(rangeLabel);
+    let y = drawDailyHeader(cmds, MT + 24, dayStart, dayEnd);
+
+    if (!rows.length) {
+      strokeRect(cmds, ML, y, tableW, 22, C_GRID, 0.4);
+      drawCellText(cmds, ['No employee records for this month.'], ML, y, tableW, 22, 8, false, C_MUTE, 'center');
+      continue;
+    }
+
+    rows.forEach((r, idx) => {
+      const nameLines = pdfWrap(r.name, LEFT_W[2] - 6, 6.5, false, 2);
+      const rh = nameLines.length > 1 ? 23 : 17;
+      if (y + rh > MAX_Y) {
+        drawLine(cmds, ML, y, ML + tableW, y, C_SEP, 0.7);
+        cmds = newPage(rangeLabel + ' (cont.)');
+        y = drawDailyHeader(cmds, MT + 24, dayStart, dayEnd);
+      }
+      if (idx % 2 === 1) fillRect(cmds, ML, y, tableW, rh, C_ZEB);
+
+      // Left fixed cells
+      let cx = ML;
+      const leftVals = [r.labor_type || 'NA', r.staff_id || '-', nameLines];
+      LEFT_W.forEach((w, i) => {
+        const val = leftVals[i];
+        const lines = Array.isArray(val) ? val : [val];
+        const isNa = !Array.isArray(val) && val === 'NA';
+        drawCellText(cmds, lines, cx, y, w, rh, 6.5, false, isNa ? C_MUTE : C_DARK, i === 2 ? 'left' : 'center');
+        strokeRect(cmds, cx, y, w, rh, C_GRID, 0.4);
+        cx += w;
+      });
+
+      // Daily cells
+      for (let d = dayStart; d <= dayEnd; d++) {
+        const dx = cx;
+        const cell = r.cells[d - 1] || { in: 'NA', out: 'NA', wh: 'NA', ot: 'NA' };
+        const hasIn = cell.in !== 'NA';
+        const vals = hasIn ? [cell.in, cell.out, cell.wh, cell.ot] : ['NA', 'NA', 'NA', 'NA'];
+        let sx = dx;
+        DAY_W.forEach((sw, j) => {
+          const v = vals[j];
+          const str = String(v);
+          const isNa = str === 'NA';
+          const isOtPos = j === 3 && typeof v === 'number' && v > 0;
+          const color = isNa ? C_MUTE : (isOtPos ? C_OT : C_DARK);
+          drawCellText(cmds, [str], sx, y, sw, rh, 6.3, isOtPos, color, 'center');
+          strokeRect(cmds, sx, y, sw, rh, C_GRID, 0.4);
+          sx += sw;
+        });
+        drawLine(cmds, dx, y, dx, y + rh, C_SEP, 0.75);
+        cx += DAY_TOTAL_W;
+      }
+      drawLine(cmds, ML + tableW, y, ML + tableW, y + rh, C_SEP, 0.7);
+      drawLine(cmds, ML, y, ML, y + rh, C_SEP, 0.7);
+      y += rh;
+    });
+    drawLine(cmds, ML, y, ML + tableW, y, C_SEP, 0.7);
+  }
+
+  // Add footer (timestamp + Page X of Y) to every page
+  const totalPages = pages.length;
+  pages.forEach((cmds, pi) => {
+    const fy = PH - MB - 4;
+    cmds.push('BT /F1 7.5 Tf ' + C_MUTE + ' rg ' + f(ML) + ' ' + f(PH - fy) + ' Td (' + pdfEsc(genStamp) + ') Tj ET');
+    const pText = 'Page ' + (pi + 1) + ' of ' + totalPages;
+    const pw = pdfTextWidth(pText, 7.5, false);
+    cmds.push('BT /F1 7.5 Tf ' + C_MUTE + ' rg ' + f(PW - MR - pw) + ' ' + f(PH - fy) + ' Td (' + pdfEsc(pText) + ') Tj ET');
+  });
+
+  // Assemble valid PDF 1.4 document with exact byte offsets
+  const objs = [];
+  const pageIds = [];
+  for (let i = 0; i < totalPages; i++) pageIds.push(6 + i * 2);
+
+  objs.push('<< /Type /Catalog /Pages 2 0 R >>');
+  objs.push('<< /Type /Pages /Kids [' + pageIds.map(id => id + ' 0 R').join(' ') + '] /Count ' + totalPages + ' >>');
+  objs.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  objs.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+
+  pages.forEach((cmds, i) => {
+    const stream = cmds.join('\n');
+    const contentId = 5 + i * 2;
+    objs.push('<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream');
+    objs.push(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + f(PW) + ' ' + f(PH) + '] ' +
+      '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ' + contentId + ' 0 R >>'
+    );
+  });
+
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (let i = 0; i < objs.length; i++) {
+    offsets.push(pdf.length);
+    pdf += (i + 1) + ' 0 obj\n' + objs[i] + '\nendobj\n';
+  }
+  const xrefPos = pdf.length;
+  pdf += 'xref\n0 ' + (objs.length + 1) + '\n0000000000 65535 f \n';
+  for (let i = 1; i <= objs.length; i++) {
+    pdf += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  }
+  pdf += 'trailer\n<< /Size ' + (objs.length + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefPos + '\n%%EOF\n';
+
+  const bytes = new Uint8Array(pdf.length);
+  for (let i = 0; i < pdf.length; i++) bytes[i] = pdf.charCodeAt(i) & 0xFF;
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  const filename = 'dashboard-' + year + '-' + String(month).padStart(2, '0') + '.pdf';
+  return { blob, filename };
+}
+
+function triggerDownload(blob, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = filename;
@@ -1696,6 +2104,16 @@ async function writeDashboardXlsx(rows, year, month) {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+async function writeDashboardXlsx(rows, year, month) {
+  const { blob, filename } = await buildDashboardXlsx(rows, year, month);
+  triggerDownload(blob, filename);
+}
+
+function writeDashboardPdf(rows, year, month) {
+  const { blob, filename } = buildDashboardPdf(rows, year, month);
+  triggerDownload(blob, filename);
 }
 
 function blobToBase64(blob) {
@@ -1719,7 +2137,7 @@ async function sendDashboard() {
   if (mv) { const p = mv.split('-'); year = +p[0]; month = +p[1]; }
   else { const t = new Date(); year = t.getFullYear(); month = t.getMonth() + 1; }
 
-  say('dashMsg', '⏳ Generating and sending…', true);
+  say('dashMsg', '⏳ Generating Excel + PDF and sending…', true);
   try {
     await fetchEmployees();
     const { data, error } = await sb.rpc('admin_records', { p_admin_pin: pin, p_limit: 10000 });
@@ -1732,6 +2150,8 @@ async function sendDashboard() {
     const rows = buildDashboardData(adminData, year, month, includeInactive);
     const { blob, filename } = await buildDashboardXlsx(rows, year, month);
     const file_base64 = await blobToBase64(blob);
+    const pdfRes = buildDashboardPdf(rows, year, month);
+    const pdf_base64 = await blobToBase64(pdfRes.blob);
     const resp = await fetch(CFG.SUPABASE_URL + '/functions/v1/send-dashboard', {
       method: 'POST',
       headers: {
@@ -1745,17 +2165,19 @@ async function sendDashboard() {
         month: year + '-' + String(month).padStart(2, '0'),
         filename,
         file_base64,
+        pdf_filename: pdfRes.filename,
+        pdf_base64,
       }),
     });
     const out = await resp.json();
     if (!resp.ok || !out.ok) { say('dashMsg', '❌ ' + (out.msg || 'Send failed'), false); return; }
-    say('dashMsg', '✅ Dashboard sent to ' + to, true);
+    say('dashMsg', '✅ Dashboard (Excel + PDF) sent to ' + to, true);
   } catch (e) {
     say('dashMsg', '❌ ' + (e.message || 'Send failed'), false);
   }
 }
 
-async function exportDashboard() {
+async function exportDashboard(mode = 'both') {
   if (!sb) return;
   const pin = document.getElementById('adminPin').value.trim();
   const mv = document.getElementById('dashMonth').value;
@@ -1764,17 +2186,32 @@ async function exportDashboard() {
   else { const t = new Date(); year = t.getFullYear(); month = t.getMonth() + 1; }
 
   say('dashMsg', '⏳ Generating dashboard…', true);
-  await fetchEmployees();
-  const { data, error } = await sb.rpc('admin_records', { p_admin_pin: pin, p_limit: 10000 });
-  if (error || !data.ok) { say('dashMsg', '❌ ' + (data && data.msg || 'Network error'), false); return; }
-  adminData = data.records || [];
-  adminFullLoaded = true;
-  renderRecords();
-  updateMissedBadge(findMissedPunches(adminData));
-  const includeInactive = document.getElementById('dashIncludeInactive').value === 'all';
-  const rows = buildDashboardData(adminData, year, month, includeInactive);
-  await writeDashboardXlsx(rows, year, month);
-  say('dashMsg', '✅ Dashboard downloaded (' + rows.length + ' employees)', true);
+  try {
+    await fetchEmployees();
+    const { data, error } = await sb.rpc('admin_records', { p_admin_pin: pin, p_limit: 10000 });
+    if (error || !data.ok) { say('dashMsg', '❌ ' + (data && data.msg || 'Network error'), false); return; }
+    adminData = data.records || [];
+    adminFullLoaded = true;
+    renderRecords();
+    updateMissedBadge(findMissedPunches(adminData));
+    const includeInactive = document.getElementById('dashIncludeInactive').value === 'all';
+    const rows = buildDashboardData(adminData, year, month, includeInactive);
+
+    if (mode === 'xlsx') {
+      await writeDashboardXlsx(rows, year, month);
+      say('dashMsg', '✅ Excel dashboard downloaded (' + rows.length + ' employees)', true);
+    } else if (mode === 'pdf') {
+      writeDashboardPdf(rows, year, month);
+      say('dashMsg', '✅ PDF dashboard downloaded (' + rows.length + ' employees)', true);
+    } else {
+      await writeDashboardXlsx(rows, year, month);
+      await new Promise(resolve => setTimeout(resolve, 350));
+      writeDashboardPdf(rows, year, month);
+      say('dashMsg', '✅ Excel + PDF dashboard downloaded (' + rows.length + ' employees)', true);
+    }
+  } catch (e) {
+    say('dashMsg', '❌ ' + (e.message || 'Export failed'), false);
+  }
 }
 
 // ---- Out-of-Range Check-ins ----
