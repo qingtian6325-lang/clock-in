@@ -38,12 +38,19 @@ from email.header import Header
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo
 
 import requests
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.pdfgen import canvas as rl_canvas
+from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Table, TableStyle
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
@@ -282,29 +289,38 @@ def render_xlsx(year, month, days, rows, path):
     ws = wb.active
     ws.title = "Dashboard"
 
-    thin = Side(style="thin", color="D0D0D0")
+    thin = Side(style="thin", color="B0B0B0")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     hdr_fill = PatternFill("solid", fgColor="FF1F4E79")
     sub_fill = PatternFill("solid", fgColor="FFD9E2F3")
+    zebra_fill = PatternFill("solid", fgColor="FFF8FAFC")
     hdr_font = Font(bold=True, color="FFFFFF", size=11)
-    sub_font = Font(bold=True, size=10)
+    sub_font = Font(bold=True, color="0F172A", size=9.5)
+    data_font = Font(color="0F172A", size=10)
+    na_font = Font(color="94A3B8", size=10)
+    ot_font = Font(bold=True, color="1D4ED8", size=10)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
     ncols = 3 + 4 * len(days)
 
-    # title row
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncols)
+    # Row 1: Title merged strictly within A1:C1 so it repeats cleanly with print_title_cols A:C
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=3)
     c = ws.cell(row=1, column=1, value=title)
-    c.font = Font(bold=True, size=14)
-    c.alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[1].height = 30
+    c.font = Font(bold=True, size=13, color="1F4E79")
+    c.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 28
 
-    # fixed headers + day headers (merged, 4 cols each)
-    for ci, h in enumerate(["DL/IDL", "Staff ID", "Name"], start=1):
+    # Row 2-3: Fixed left headers merged vertically (A2:A3, B2:B3, C2:C3)
+    for ci, h in enumerate(["DL/IDL", "ID", "Name"], start=1):
+        ws.merge_cells(start_row=2, start_column=ci, end_row=3, end_column=ci)
         cc = ws.cell(row=2, column=ci, value=h)
         cc.font = hdr_font
         cc.fill = hdr_fill
         cc.alignment = center
+        ws.cell(row=3, column=ci).fill = hdr_fill
+
+    # Row 2: Day headers (merged 4 cols each)
     for i, day in enumerate(days):
         col = 4 + i * 4
         ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + 3)
@@ -312,26 +328,31 @@ def render_xlsx(year, month, days, rows, path):
         cc.font = hdr_font
         cc.fill = hdr_fill
         cc.alignment = center
+        for j in range(1, 4):
+            ws.cell(row=2, column=col + j).fill = hdr_fill
     ws.row_dimensions[2].height = 22
 
-    # sub-headers: In | Out | WH | OT per day
-    for ci in range(1, 4):
-        cc = ws.cell(row=3, column=ci, value="")
-        cc.fill = sub_fill
+    # Row 3: Sub-headers per day
+    sub_headers = ("Clock In Time", "Clock Out Time", "Working Hours", "OT")
     for i, day in enumerate(days):
-        for j, h in enumerate(("In", "Out", "WH", "OT")):
+        for j, h in enumerate(sub_headers):
             cc = ws.cell(row=3, column=4 + i * 4 + j, value=h)
             cc.font = sub_font
             cc.fill = sub_fill
             cc.alignment = center
-    ws.row_dimensions[3].height = 18
+    ws.row_dimensions[3].height = 28
 
-    # data rows: [in][out][wh][ot] per day
+    # Data rows: [Clock In Time][Clock Out Time][Working Hours][OT] per day
     for ri, r in enumerate(rows):
         excel_row = 4 + ri
-        ws.cell(row=excel_row, column=1, value=r["labor_type"] or NA)
-        ws.cell(row=excel_row, column=2, value=r["staff_id"])
-        ws.cell(row=excel_row, column=3, value=r["name"])
+        is_alt = ri % 2 == 1
+        fixed_vals = [r["labor_type"] or NA, r["staff_id"], r["name"]]
+        for ci, v in enumerate(fixed_vals, start=1):
+            cc = ws.cell(row=excel_row, column=ci, value=v)
+            cc.alignment = left_align if ci == 3 else center
+            cc.font = na_font if v == NA else data_font
+            if is_alt:
+                cc.fill = zebra_fill
         for i, day in enumerate(days):
             cell = r["cells"][day.isoformat()]
             base = 4 + i * 4
@@ -340,21 +361,293 @@ def render_xlsx(year, month, days, rows, path):
             for j, v in enumerate(vals):
                 cc = ws.cell(row=excel_row, column=base + j, value=v)
                 cc.alignment = center
+                if v == NA:
+                    cc.font = na_font
+                elif j == 3 and isinstance(v, (int, float)) and v > 0:
+                    cc.font = ot_font
+                else:
+                    cc.font = data_font
+                if is_alt:
+                    cc.fill = zebra_fill
+        ws.row_dimensions[excel_row].height = 28 if len(r["name"]) > 24 else 20
 
-    # borders + widths + freeze
-    for row in ws.iter_rows(min_row=1, max_row=3 + len(rows), min_col=1, max_col=ncols):
+    # Borders on table cells (rows 2..lastRow)
+    for row in ws.iter_rows(min_row=2, max_row=3 + len(rows), min_col=1, max_col=ncols):
         for cell in row:
             cell.border = border
+
+    # Column widths + freeze + print/PDF page setup
     ws.column_dimensions["A"].width = 10
     ws.column_dimensions["B"].width = 14
-    ws.column_dimensions["C"].width = 22
+    ws.column_dimensions["C"].width = 26
     for i in range(len(days)):
-        for j, w in enumerate((14, 14, 10, 10)):
+        for j, w in enumerate((14, 14, 12, 8)):
             ws.column_dimensions[get_column_letter(4 + i * 4 + j)].width = w
     ws.freeze_panes = "D4"
-    ws.sheet_properties.pageSetUpPr = None
+
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = max(1, math.ceil(len(days) / 6))
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_cols = "A:C"
+    ws.print_title_rows = "1:3"
+    ws.page_margins.left = 0.25
+    ws.page_margins.right = 0.25
+    ws.page_margins.top = 0.35
+    ws.page_margins.bottom = 0.35
+    ws.page_margins.header = 0.15
+    ws.page_margins.footer = 0.2
+    ws.oddFooter.right.text = "Page &P of &N"
 
     wb.save(path)
+    return title
+
+
+class _NumberedCanvas(rl_canvas.Canvas):
+    def __init__(self, *args, **kwargs):
+        self._doc_title = kwargs.pop("doc_title", "")
+        self._stamp = kwargs.pop("stamp", "")
+        super().__init__(*args, **kwargs)
+        self._saved_page_states = []
+
+    def showPage(self):
+        self._saved_page_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        num_pages = len(self._saved_page_states)
+        for state in self._saved_page_states:
+            self.__dict__.update(state)
+            self._draw_chrome(num_pages)
+            super().showPage()
+        super().save()
+
+    def _draw_chrome(self, page_count):
+        pw, ph = self._pagesize
+        self.saveState()
+        self.setFont("Helvetica-Bold", 12)
+        self.setFillColor(colors.HexColor("#1F4E79"))
+        self.drawString(20, ph - 28, self._doc_title)
+        self.setStrokeColor(colors.HexColor("#1F4E79"))
+        self.setLineWidth(1.0)
+        self.line(20, ph - 34, pw - 20, ph - 34)
+        self.setFont("Helvetica", 7.5)
+        self.setFillColor(colors.HexColor("#64748B"))
+        self.drawString(20, 14, self._stamp)
+        self.drawRightString(pw - 20, 14, f"Page {self._pageNumber} of {page_count}")
+        self.restoreState()
+
+
+def render_pdf(year, month, days, rows, path):
+    """Render an A4 Landscape PDF dashboard (Monthly Summary + 5-day-per-page daily breakdown)."""
+    title = f"Attendance Dashboard - {date(year, month, 1).strftime('%B %Y')}"
+    gen_stamp = f"Generated: {datetime.now(TZ).strftime('%Y-%m-%d %H:%M')} MYT"
+
+    page_w, page_h = landscape(A4)
+    usable_w = page_w - 40  # 20pt left + 20pt right margins
+
+    c_navy = colors.HexColor("#1F4E79")
+    c_sub = colors.HexColor("#D9E2F3")
+    c_zebra = colors.HexColor("#F8FAFC")
+    c_dark = colors.HexColor("#0F172A")
+    c_mute = colors.HexColor("#94A3B8")
+    c_ot = colors.HexColor("#1D4ED8")
+    c_grid = colors.HexColor("#CBD5E1")
+    c_sep = colors.HexColor("#64748B")
+
+    name_style_sum = ParagraphStyle(
+        "NameSum", fontName="Helvetica", fontSize=8, leading=10,
+        textColor=c_dark, alignment=TA_LEFT,
+    )
+    name_style_day = ParagraphStyle(
+        "NameDay", fontName="Helvetica", fontSize=6.5, leading=8,
+        textColor=c_dark, alignment=TA_LEFT,
+    )
+
+    doc = SimpleDocTemplate(
+        path,
+        pagesize=landscape(A4),
+        leftMargin=20,
+        rightMargin=20,
+        topMargin=42,
+        bottomMargin=28,
+        title=title,
+    )
+    story = []
+
+    # ---- Part 1: Monthly Summary ----
+    sum_widths = [75, 120, usable_w - 515, 100, 120, 100]
+    sum_data = [
+        [f"Monthly Summary ({len(rows)} Employees)", "", "", "", "", ""],
+        ["DL/IDL", "ID", "Name", "Days Present", "Total Working Hours", "Total OT"],
+    ]
+    sum_style = [
+        ("SPAN", (0, 0), (-1, 0)),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 9),
+        ("TEXTCOLOR", (0, 0), (-1, 0), c_sep),
+        ("ALIGN", (0, 0), (-1, 0), "LEFT"),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+        ("TOPPADDING", (0, 0), (-1, 0), 0),
+        ("LEFTPADDING", (0, 0), (-1, 0), 0),
+        ("BACKGROUND", (0, 1), (-1, 1), c_navy),
+        ("TEXTCOLOR", (0, 1), (-1, 1), colors.white),
+        ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 1), (-1, 1), 8.5),
+        ("ALIGN", (0, 1), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 1), (-1, -1), "MIDDLE"),
+        ("FONTNAME", (0, 2), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 2), (-1, -1), 8),
+        ("TEXTCOLOR", (0, 2), (-1, -1), c_dark),
+        ("ALIGN", (2, 2), (2, -1), "LEFT"),
+        ("LEFTPADDING", (0, 1), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 1), (-1, -1), 4),
+        ("TOPPADDING", (0, 1), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 4),
+        ("GRID", (0, 1), (-1, -1), 0.4, c_grid),
+        ("BOX", (0, 1), (-1, -1), 0.75, c_sep),
+    ]
+    if not rows:
+        sum_data.append(["No employee records for this month.", "", "", "", "", ""])
+        sum_style.append(("SPAN", (0, 2), (-1, 2)))
+        sum_style.append(("TEXTCOLOR", (0, 2), (-1, 2), c_mute))
+    else:
+        for idx, r in enumerate(rows):
+            row_i = 2 + idx
+            labor = r["labor_type"] or NA
+            sum_data.append([
+                labor,
+                r["staff_id"] or "-",
+                Paragraph(xml_escape(r["name"]), name_style_sum),
+                str(r["days_present"]),
+                str(r["total_wh"]),
+                str(r["total_ot"]),
+            ])
+            if idx % 2 == 1:
+                sum_style.append(("BACKGROUND", (0, row_i), (-1, row_i), c_zebra))
+            if labor == NA:
+                sum_style.append(("TEXTCOLOR", (0, row_i), (0, row_i), c_mute))
+            if r["total_ot"] > 0:
+                sum_style.append(("TEXTCOLOR", (5, row_i), (5, row_i), c_ot))
+                sum_style.append(("FONTNAME", (5, row_i), (5, row_i), "Helvetica-Bold"))
+
+    sum_table = Table(sum_data, colWidths=sum_widths, repeatRows=2, hAlign="LEFT")
+    sum_table.setStyle(TableStyle(sum_style))
+    story.append(sum_table)
+
+    # ---- Part 2: Daily Detail (5 days per page, never splitting a day) ----
+    days_per_page = 5
+    left_w = [30, 54, 97]
+    day_w = [41, 41, 26, 16]
+    sub_hdrs = ["Clock In\nTime", "Clock Out\nTime", "Working\nHours", "OT"]
+
+    for start_idx in range(0, len(days), days_per_page):
+        chunk = days[start_idx : start_idx + days_per_page]
+        n_days = len(chunk)
+        ncols = 3 + 4 * n_days
+        story.append(PageBreak())
+
+        d0, d1 = chunk[0], chunk[-1]
+        range_label = (
+            f"Daily Detail: {d0.day}-{d0.strftime('%b')}"
+            + (f" to {d1.day}-{d1.strftime('%b')}" if n_days > 1 else "")
+        )
+
+        banner_row = [range_label] + [""] * (ncols - 1)
+        date_row = ["DL/IDL", "ID", "Name"]
+        sub_row = ["", "", ""]
+        for d in chunk:
+            date_row.extend([f"{d.day}-{d.strftime('%b')}", "", "", ""])
+            sub_row.extend(sub_hdrs)
+
+        tbl_data = [banner_row, date_row, sub_row]
+        tbl_style = [
+            ("SPAN", (0, 0), (-1, 0)),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 9),
+            ("TEXTCOLOR", (0, 0), (-1, 0), c_sep),
+            ("ALIGN", (0, 0), (-1, 0), "LEFT"),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+            ("TOPPADDING", (0, 0), (-1, 0), 0),
+            ("LEFTPADDING", (0, 0), (-1, 0), 0),
+            ("SPAN", (0, 1), (0, 2)),
+            ("SPAN", (1, 1), (1, 2)),
+            ("SPAN", (2, 1), (2, 2)),
+            ("BACKGROUND", (0, 1), (-1, 1), c_navy),
+            ("BACKGROUND", (0, 2), (2, 2), c_navy),
+            ("TEXTCOLOR", (0, 1), (-1, 1), colors.white),
+            ("TEXTCOLOR", (0, 2), (2, 2), colors.white),
+            ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 1), (-1, 1), 7.5),
+            ("BACKGROUND", (3, 2), (-1, 2), c_sub),
+            ("TEXTCOLOR", (3, 2), (-1, 2), c_dark),
+            ("FONTNAME", (3, 2), (-1, 2), "Helvetica-Bold"),
+            ("FONTSIZE", (3, 2), (-1, 2), 5.6),
+            ("LEADING", (3, 2), (-1, 2), 6.8),
+            ("ALIGN", (0, 1), (-1, -1), "CENTER"),
+            ("VALIGN", (0, 1), (-1, -1), "MIDDLE"),
+            ("FONTNAME", (0, 3), (-1, -1), "Helvetica"),
+            ("FONTSIZE", (0, 3), (-1, -1), 6.3),
+            ("LEADING", (0, 3), (-1, -1), 7.5),
+            ("TEXTCOLOR", (0, 3), (-1, -1), c_dark),
+            ("ALIGN", (2, 3), (2, -1), "LEFT"),
+            ("LEFTPADDING", (0, 1), (-1, -1), 1.5),
+            ("RIGHTPADDING", (0, 1), (-1, -1), 1.5),
+            ("LEFTPADDING", (2, 3), (2, -1), 3),
+            ("RIGHTPADDING", (2, 3), (2, -1), 3),
+            ("TOPPADDING", (0, 1), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 1), (-1, -1), 3),
+            ("GRID", (0, 1), (-1, -1), 0.4, c_grid),
+            ("BOX", (0, 1), (-1, -1), 0.75, c_sep),
+        ]
+        for di in range(n_days):
+            base = 3 + di * 4
+            tbl_style.append(("SPAN", (base, 1), (base + 3, 1)))
+            tbl_style.append(("LINEBEFORE", (base, 1), (base, -1), 0.75, c_sep))
+
+        if not rows:
+            tbl_data.append(["No employee records for this month."] + [""] * (ncols - 1))
+            tbl_style.append(("SPAN", (0, 3), (-1, 3)))
+            tbl_style.append(("TEXTCOLOR", (0, 3), (-1, 3), c_mute))
+        else:
+            for idx, r in enumerate(rows):
+                row_i = 3 + idx
+                labor = r["labor_type"] or NA
+                row_cells = [
+                    labor,
+                    r["staff_id"] or "-",
+                    Paragraph(xml_escape(r["name"]), name_style_day),
+                ]
+                if idx % 2 == 1:
+                    tbl_style.append(("BACKGROUND", (0, row_i), (-1, row_i), c_zebra))
+                if labor == NA:
+                    tbl_style.append(("TEXTCOLOR", (0, row_i), (0, row_i), c_mute))
+
+                for di, d in enumerate(chunk):
+                    base = 3 + di * 4
+                    cell = r["cells"][d.isoformat()]
+                    has_in = cell["in"] != NA
+                    vals = [cell["in"], cell["out"], cell["wh"], cell["ot"]] if has_in else [NA, NA, NA, NA]
+                    for j, v in enumerate(vals):
+                        col_i = base + j
+                        row_cells.append(str(v))
+                        if v == NA:
+                            tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_mute))
+                        elif j == 3 and isinstance(v, (int, float)) and v > 0:
+                            tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_ot))
+                            tbl_style.append(("FONTNAME", (col_i, row_i), (col_i, row_i), "Helvetica-Bold"))
+                tbl_data.append(row_cells)
+
+        col_widths = left_w + day_w * n_days
+        tbl = Table(tbl_data, colWidths=col_widths, repeatRows=3, hAlign="LEFT")
+        tbl.setStyle(TableStyle(tbl_style))
+        story.append(tbl)
+
+    doc.build(
+        story,
+        canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, doc_title=title, stamp=gen_stamp, **kw),
+    )
     return title
 
 
@@ -368,9 +661,9 @@ def render_html(title, rows):
     return f"""\
 <html><body style="font-family:sans-serif">
 <h2>📋 {title}</h2>
-<p>See the attached spreadsheet for the full daily breakdown.</p>
+<p>See the attached Excel and PDF files for the full daily breakdown.</p>
 <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse">
-<tr style="background:#f0f0f0"><th>DL/IDL</th><th>Staff ID</th><th>Name</th><th>Days Present</th><th>Total WH</th><th>Total OT</th></tr>
+<tr style="background:#f0f0f0"><th>DL/IDL</th><th>ID</th><th>Name</th><th>Days Present</th><th>Total Working Hours</th><th>Total OT</th></tr>
 {body_rows}
 </table>
 <p style="color:#888;font-size:12px">Generated automatically by the attendance system. Please do not reply.</p>
@@ -379,7 +672,7 @@ def render_html(title, rows):
 
 # ---------- email sending ----------
 
-def send_email(subject, html_body, attach_path, attach_name):
+def send_email(subject, html_body, attachments):
     msg = MIMEMultipart()
     msg["From"] = SMTP_USER
     msg["To"] = REPORT_TO
@@ -388,14 +681,15 @@ def send_email(subject, html_body, attach_path, attach_name):
     msg["Subject"] = Header(subject, "utf-8")
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    with open(attach_path, "rb") as f:
-        part = MIMEApplication(
-            f.read(),
-            Name=attach_name,
-            _subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    part["Content-Disposition"] = f'attachment; filename="{attach_name}"'
-    msg.attach(part)
+    for attach_path, attach_name, subtype in attachments:
+        with open(attach_path, "rb") as f:
+            part = MIMEApplication(
+                f.read(),
+                Name=attach_name,
+                _subtype=subtype,
+            )
+        part["Content-Disposition"] = f'attachment; filename="{attach_name}"'
+        msg.attach(part)
 
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
         s.starttls()
@@ -422,12 +716,21 @@ def main():
     days, rows = build_dashboard(employees, records, year, month)
 
     xlsx_name = f"attendance-dashboard-{year}-{month:02d}.xlsx"
+    pdf_name = f"attendance-dashboard-{year}-{month:02d}.pdf"
     title = render_xlsx(year, month, days, rows, xlsx_name)
+    render_pdf(year, month, days, rows, pdf_name)
 
     html = render_html(title, rows)
-    send_email(title, html, xlsx_name, xlsx_name)
+    send_email(
+        title,
+        html,
+        [
+            (xlsx_name, xlsx_name, "vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            (pdf_name, pdf_name, "pdf"),
+        ],
+    )
 
-    print(f"sent to {REPORT_TO}: {len(employees)} employees, {len(days)} days")
+    print(f"sent Excel + PDF to {REPORT_TO}: {len(employees)} employees, {len(days)} days")
     return 0
 
 
