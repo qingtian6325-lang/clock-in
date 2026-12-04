@@ -614,8 +614,9 @@ async function doClock(action) {
   try {
     let lat = null;
     let lng = null;
-    // Only Clock In checks GPS location; Clock Out is completely unrestricted
-    if (action === 'in' && LOCATION_ENABLED) {
+    // Only Clock In checks GPS location; Clock Out is completely unrestricted.
+    // Avoid awaiting before getPosition() when policy is already loaded so iOS Safari preserves user gesture!
+    if (action === 'in' && LOCATION_ENABLED && !locationPolicyLoaded) {
       if (locationPolicyReady) await locationPolicyReady;
       if (!locationPolicyLoaded) await loadLocationPolicy();
     }
@@ -692,7 +693,7 @@ async function getPosition() {
     if (err && err.code === 1) {
       return {
         ok: false,
-        error: '❌ Location permission denied. Please allow GPS/Location access in your browser settings and try again.'
+        error: '❌ Location permission denied. Please enable Location in browser/phone settings (iPhone: Settings → Privacy & Security → Location Services → Safari Websites → Ask or While Using) and try again.'
       };
     }
     // Code 2 (POSITION_UNAVAILABLE) or 3 (TIMEOUT): retry with network/Wi-Fi positioning
@@ -703,7 +704,7 @@ async function getPosition() {
       if (err2 && err2.code === 1) {
         return {
           ok: false,
-          error: '❌ Location permission denied. Please allow GPS/Location access in your browser settings and try again.'
+          error: '❌ Location permission denied. Please enable Location in browser/phone settings (iPhone: Settings → Privacy & Security → Location Services → Safari Websites → Ask or While Using) and try again.'
         };
       }
       return {
