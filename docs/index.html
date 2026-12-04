@@ -430,9 +430,9 @@
 <script>
 const CFG = window.APP_CONFIG || {};
 const TZ = 'Asia/Kuala_Lumpur';
-// Location verification on Clock In (GPS geofence). Clock Out is unrestricted.
+// Location verification on both Clock In and Clock Out (GPS geofence).
 const LOCATION_ENABLED = true;
-let locationPolicy = { required: false, radius_km: 5, clock_in_only: true };
+let locationPolicy = { required: false, radius_km: 5, clock_in_only: false };
 let locationPolicyLoaded = false;
 let locationPolicyReady = null;
 // Staff ID -> custom background image (in docs/). Uppercase IDs.
@@ -485,7 +485,7 @@ function updateLocationNotice() {
   const el = document.getElementById('locNotice');
   if (!el) return;
   if (LOCATION_ENABLED && locationPolicy.required) {
-    el.textContent = '📍 Clock In requires GPS location verification at the designated site';
+    el.textContent = '📍 Clock In & Clock Out require GPS location verification at the designated site';
     el.classList.remove('hidden');
   } else {
     el.classList.add('hidden');
@@ -501,7 +501,7 @@ async function loadLocationPolicy() {
       locationPolicy = {
         required: data.required !== false,
         radius_km: Number(data.radius_km) > 0 ? Number(data.radius_km) : 5,
-        clock_in_only: data.clock_in_only !== false
+        clock_in_only: false
       };
       locationPolicyLoaded = true;
       updateLocationNotice();
@@ -614,13 +614,13 @@ async function doClock(action) {
   try {
     let lat = null;
     let lng = null;
-    // Only Clock In checks GPS location; Clock Out is completely unrestricted.
+    // Both Clock In and Clock Out require GPS location verification when enabled.
     // Avoid awaiting before getPosition() when policy is already loaded so iOS Safari preserves user gesture!
-    if (action === 'in' && LOCATION_ENABLED && !locationPolicyLoaded) {
+    if (LOCATION_ENABLED && !locationPolicyLoaded) {
       if (locationPolicyReady) await locationPolicyReady;
       if (!locationPolicyLoaded) await loadLocationPolicy();
     }
-    if (action === 'in' && LOCATION_ENABLED && locationPolicy.required) {
+    if (LOCATION_ENABLED && locationPolicy.required) {
       say('📍 Getting your location…', null);
       const loc = await getPosition();
       if (!loc.ok) {
@@ -646,7 +646,7 @@ async function doClock(action) {
       msgText = 'Outside allowed area. You are not within the designated site range.';
     }
     let text = (data.ok ? '✅ ' : '❌ ') + msgText + (data.ts ? ` (${fmt(data.ts)})` : '');
-    if (data.ok && action === 'in' && LOCATION_ENABLED && locationPolicy.required) {
+    if (data.ok && LOCATION_ENABLED && locationPolicy.required) {
       text += ' · 📍 Within range';
     }
     if (action === 'in' && lastWasAutoOut && data.ok) {

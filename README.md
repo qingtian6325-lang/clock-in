@@ -32,7 +32,7 @@ Start of month → GitHub Actions → generate report → Gmail to designated in
   auto-refreshes every minute), so everyone can see who is around
 - ✅ 📊 **Live Shift Coverage (`coverage.html`)** — public read-only shift coverage
   and escalation board with automatic Shift Lead priority (`IDL > DL`) and one-click Teams copy
-- ✅ 📍 **GPS Geofence (Clock In only)** — requires fresh GPS within **5 km** (configurable via `company_radius_km` & `location_required`) for Clock In, with automatic high-accuracy → Wi-Fi/cell fallback indoors; **Clock Out is unrestricted**
+- ✅ 📍 **GPS Geofence (Clock In & Clock Out)** — requires fresh GPS within the configured site radius (default **5 km**, configurable via `company_radius_km` & `location_required`) for both Clock In and Clock Out, with automatic high-accuracy → Wi-Fi/cell fallback indoors
 - ✅ Admin page: view all records, add/edit employees, **backfill missed clock-ins**, **⚠️ Missed Punches** review panel, **📍 Out-of-Range Check-ins**, export Excel & PDF
 - ✅ Automatic **`Miss Clock`** flagging (red highlight `#FEE2E2` / `#B91C1C`) across Admin Records, Raw Export (`Status` column), Excel Dashboard (`Dashboard` + `Summary` sheets), PDF Dashboard, and Email reports (with top `⚠️ Miss Clock Alert`)
 - ✅ Night-shift support (e.g. 8 PM in → 5 AM out counts as the same day)
@@ -48,9 +48,8 @@ Start of month → GitHub Actions → generate report → Gmail to designated in
 - **Alternating Interlock**: Staff must Clock In before Clocking Out. Double-clocking the same action or clocking out without an initial Clock In is prevented.
 - **15-second Debounce Protection**: Once clocked in, clocking out is disabled for 15 seconds to prevent accidental double-clicks or lag-induced early exits.
 
-#### 2. GPS Geofence (Clock In Only)
-- **Clock In Verification**: When `location_required = 'true'`, Clock In requires fresh GPS coordinates (`maximumAge: 0`) within the configured radius (default **5 km** from the company site), enforced server-side via Haversine distance. If indoor satellite lock times out, the browser automatically falls back to Wi-Fi/cell positioning.
-- **Clock Out Unrestricted**: Clock Out never prompts for GPS and has no distance restriction.
+#### 2. GPS Geofence (Clock In & Clock Out)
+- **Location Verification**: When `location_required = 'true'`, both **Clock In** and **Clock Out** require fresh GPS coordinates (`maximumAge: 0`) within the configured radius (default **5 km** from the company site), enforced server-side via Haversine distance. If indoor satellite lock times out, the browser automatically falls back to Wi-Fi/cell positioning.
 - **Admin Controls**: Update coordinates/radius with `admin_set_location(pin, lat, lng, label, radius_km)` or toggle enforcement via `settings.location_required` (`'true'` / `'false'`).
 
 #### 3. 14-Hour Auto Clock-Out & Employee Alert
@@ -251,7 +250,7 @@ clock-in-cloud/
 - ✅ 打卡 / 下班打卡（输入工号，名字自动显示）
 - ✅ 🟢 **On-site now 在岗看板** —— 显示当前谁已打卡在岗（只显示名字，每分钟自动刷新），方便知道谁在、找谁
 - ✅ 📊 **Live Shift Coverage 排班看板（`coverage.html`）** —— 公开只读排班与升级联系人看板，自动按 `IDL > DL` + 优先级指定 Shift Lead，支持一键复制 Teams 表格
-- ✅ 📍 **GPS 定位地理围栏（仅限制 Clock In）** —— 上班打卡强制验证新鲜 GPS 位置必须在公司 **5 km** 范围内（室内自动由高精度 GPS 降级至 Wi-Fi/基站定位）；**下班打卡（Clock Out）完全不限距离、不弹定位窗**
+- ✅ 📍 **GPS 定位地理围栏（上下班打卡均需验证）** —— **Clock In 与 Clock Out** 均强制验证新鲜 GPS 位置必须在公司规定范围（默认 **5 km**）内，室内自动由高精度 GPS 降级至 Wi-Fi/基站定位
 - ✅ 管理页：查看全部记录、加 / 改员工、**补打卡**、**⚠️ Missed Punches 异常核查**、**📍 Out-of-Range Check-ins**、导出 Excel + PDF
 - ✅ **`Miss Clock` 全链路红底标示** —— 未核实的 14h 自动下班、缺下班卡、缺上班卡在管理后台记录、原始导出（`Status` 栏）、Excel Dashboard（含 `Summary` 分页）、PDF Dashboard 及 Email 报表（含顶部 `⚠️ Miss Clock Alert` 警告块）中统一标红显示 `Miss Clock` 且不计入总工时/OT
 - ✅ 支持夜班（比如晚上 8 点上班 → 凌晨 5 点下班，算同一天）
@@ -403,9 +402,8 @@ clock-in-cloud/
 - **交替互锁**：员工必须先 Clock In 才能 Clock Out。禁止连续两次同方向打卡，也禁止无上班卡直接 Clock Out。
 - **15 秒防连击保护**：员工打上班卡后，15 秒内不允许点击下班打卡，避免因网络卡顿或手抖连击导致秒退。
 
-#### 2. GPS 定位围栏（仅限制 Clock In，Clock Out 不限制）
-- **上班打卡强制定位**：当数据库 `location_required = 'true'` 时，Clock In 必须通过 `https://` 获取实时位置（`maximumAge: 0`），并在服务端校验距公司坐标不超过设定半径（默认 **5 km**）；厂房室内卫星超时会自动降级至 Wi-Fi / 基站定位。
-- **下班打卡完全不限制**：Clock Out 不弹定位权限窗，任何地点均可直接打卡下班。
+#### 2. GPS 定位围栏（上下班打卡均限制）
+- **上班与下班均需定位验证**：当数据库 `location_required = 'true'` 时，**Clock In 和 Clock Out** 都必须通过 `https://` 获取实时位置（`maximumAge: 0`），并在服务端校验距公司坐标不超过设定半径（默认 **5 km**）；厂房室内卫星超时会自动降级至 Wi-Fi / 基站定位。
 
 #### 3. 14 小时超时自动下班机制 (14h Auto Clock-out)
 - **触发条件**：员工打上班卡后忘记下班，当跨度超过 14 小时，系统自动插入下班卡。

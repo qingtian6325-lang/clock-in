@@ -124,7 +124,7 @@ end;
 $$;
 
 -- clock in/out by employee id (no PIN; only checks the employee exists and is active)
--- enforces GPS geofence on Clock In when settings.location_required <> 'false'; Clock Out is unrestricted
+-- enforces GPS geofence on BOTH Clock In and Clock Out when settings.location_required <> 'false'
 drop function if exists clock(bigint, text, text);
 drop function if exists clock(bigint, text);
 create or replace function clock(
@@ -188,7 +188,7 @@ begin
     );
   end if;
 
-  -- Server-side geofence verification (Clock In ONLY; Clock Out is never restricted)
+  -- Server-side geofence verification (applies to BOTH Clock In and Clock Out)
   select value into v_loc_req_txt from settings where key = 'location_required';
   v_loc_required := coalesce(lower(nullif(btrim(v_loc_req_txt), '')), 'true') <> 'false';
 
@@ -203,43 +203,41 @@ begin
     v_radius_km := 5;
   end;
 
-  if p_action = 'in' then
-    if v_loc_required then
-      if v_comp_lat is null or v_comp_lng is null then
-        return jsonb_build_object(
-          'ok', false,
-          'msg', 'Company location is not configured. Please contact an administrator.'
-        );
-      end if;
-
-      if p_lat is null or p_lng is null
-         or p_lat < -90 or p_lat > 90 or p_lng < -180 or p_lng > 180 then
-        return jsonb_build_object(
-          'ok', false,
-          'msg', 'Location is required to clock in. Please enable GPS/Location access and try again.'
-        );
-      end if;
-
-      v_dist_km := round((6371 * acos(least(1, greatest(-1,
-        sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
-        cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
-      ))))::numeric, 2)::double precision;
-
-      if v_dist_km > v_radius_km then
-        return jsonb_build_object(
-          'ok', false,
-          'msg', 'Outside allowed area. You are not within the designated site range.',
-          'in_range', false
-        );
-      end if;
-    elsif v_comp_lat is not null and v_comp_lng is not null
-          and p_lat is not null and p_lng is not null
-          and p_lat >= -90 and p_lat <= 90 and p_lng >= -180 and p_lng <= 180 then
-      v_dist_km := round((6371 * acos(least(1, greatest(-1,
-        sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
-        cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
-      ))))::numeric, 2)::double precision;
+  if v_loc_required then
+    if v_comp_lat is null or v_comp_lng is null then
+      return jsonb_build_object(
+        'ok', false,
+        'msg', 'Company location is not configured. Please contact an administrator.'
+      );
     end if;
+
+    if p_lat is null or p_lng is null
+       or p_lat < -90 or p_lat > 90 or p_lng < -180 or p_lng > 180 then
+      return jsonb_build_object(
+        'ok', false,
+        'msg', 'Location is required to clock in or out. Please enable GPS/Location access and try again.'
+      );
+    end if;
+
+    v_dist_km := round((6371 * acos(least(1, greatest(-1,
+      sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
+      cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
+    ))))::numeric, 2)::double precision;
+
+    if v_dist_km > v_radius_km then
+      return jsonb_build_object(
+        'ok', false,
+        'msg', 'Outside allowed area. You are not within the designated site range.',
+        'in_range', false
+      );
+    end if;
+  elsif v_comp_lat is not null and v_comp_lng is not null
+        and p_lat is not null and p_lng is not null
+        and p_lat >= -90 and p_lat <= 90 and p_lng >= -180 and p_lng <= 180 then
+    v_dist_km := round((6371 * acos(least(1, greatest(-1,
+      sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
+      cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
+    ))))::numeric, 2)::double precision;
   end if;
 
   v_ts := now();
@@ -249,7 +247,7 @@ begin
     'ok', true,
     'msg', v_label || ' successfully',
     'ts', v_ts,
-    'in_range', case when p_action = 'in' and v_loc_required then true else null end
+    'in_range', case when v_loc_required then true else null end
   );
 end;
 $$;
@@ -283,7 +281,7 @@ begin
     'ok', true,
     'required', v_required,
     'radius_km', v_radius_km,
-    'clock_in_only', true
+    'clock_in_only', false
   );
 end;
 $$;
@@ -786,8 +784,7 @@ begin
                end as distance_km
         from records r
         join employees e on e.id = r.employee_id
-        where r.action = 'in'
-          and coalesce(r.note, '') not ilike '%backfilled by admin%'
+        where coalesce(r.note, '') not ilike '%backfilled by admin%'
           and coalesce(r.note, '') not ilike '%auto clock-out%'
       ) t
       where t.distance_km is null or t.distance_km > v_radius_km
