@@ -432,7 +432,9 @@ const CFG = window.APP_CONFIG || {};
 const TZ = 'Asia/Kuala_Lumpur';
 // Location verification on Clock In (GPS geofence). Clock Out is unrestricted.
 const LOCATION_ENABLED = true;
-let locationPolicy = { required: true, radius_km: 5, clock_in_only: true };
+let locationPolicy = { required: false, radius_km: 5, clock_in_only: true };
+let locationPolicyLoaded = false;
+let locationPolicyReady = null;
 // Staff ID -> custom background image (in docs/). Uppercase IDs.
 // Example: 'YM2608209': 'bg-jinghao.jpg',
 const STAFF_BG = {
@@ -501,9 +503,10 @@ async function loadLocationPolicy() {
         radius_km: Number(data.radius_km) > 0 ? Number(data.radius_km) : 5,
         clock_in_only: data.clock_in_only !== false
       };
+      locationPolicyLoaded = true;
       updateLocationNotice();
     }
-  } catch (e) { /* keep default policy */ }
+  } catch (e) { /* keep safe fallback until DB policy is available */ }
 }
 
 // DB init is wrapped so the live clock keeps running even if it fails
@@ -516,7 +519,7 @@ async function loadLocationPolicy() {
     showWarn('⚠️ Failed to start the database library. Please refresh the page.');
   }
 })();
-loadLocationPolicy();
+locationPolicyReady = loadLocationPolicy();
 refreshOnsite();
 
 // Live clock
@@ -612,6 +615,10 @@ async function doClock(action) {
     let lat = null;
     let lng = null;
     // Only Clock In checks GPS location; Clock Out is completely unrestricted
+    if (action === 'in' && LOCATION_ENABLED) {
+      if (locationPolicyReady) await locationPolicyReady;
+      if (!locationPolicyLoaded) await loadLocationPolicy();
+    }
     if (action === 'in' && LOCATION_ENABLED && locationPolicy.required) {
       say('📍 Getting your location…', null);
       const loc = await getPosition();

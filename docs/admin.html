@@ -569,9 +569,8 @@
       <div class="row2">
         <input type="month" id="dashMonth">
         <select id="dashIncludeInactive" style="max-width:260px">
-          <option value="smart">Active + Inactive with punches</option>
           <option value="active">Active employees only</option>
-          <option value="all">Include all Inactive employees</option>
+          <option value="smart">Active + Inactive with punches</option>
         </select>
       </div>
       <button class="btn-blue" style="margin-top:8px" onclick="exportDashboard('both')">⬇ Download Dashboard (Excel + PDF)</button>
@@ -744,8 +743,8 @@
 <script>
 const CFG = window.APP_CONFIG || {};
 const TZ = 'Asia/Kuala_Lumpur';
-// Location features (Out-of-Range Clock-Ins, Location column, GPS edit).
-const LOCATION_ENABLED = true;
+// Out-of-Range Clock-Ins are blocked at Clock In on index.html/DB, so hide Location column & OOR panel in admin.
+const LOCATION_ENABLED = false;
 const MISS_CLOCK = 'Miss Clock';
 let sb = null;
 let employees = [];
