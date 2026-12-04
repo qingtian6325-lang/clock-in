@@ -485,7 +485,7 @@ function updateLocationNotice() {
   const el = document.getElementById('locNotice');
   if (!el) return;
   if (LOCATION_ENABLED && locationPolicy.required) {
-    el.textContent = `📍 Clock In requires GPS within ${locationPolicy.radius_km} km of designated site (Clock Out unrestricted)`;
+    el.textContent = '📍 Clock In requires GPS location verification at the designated site';
     el.classList.remove('hidden');
   } else {
     el.classList.add('hidden');
