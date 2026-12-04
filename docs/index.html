@@ -641,9 +641,13 @@ async function doClock(action) {
       say('❌ Network error, please try again', false);
       return;
     }
-    let text = (data.ok ? '✅ ' : '❌ ') + data.msg + (data.ts ? ` (${fmt(data.ts)})` : '');
-    if (data.ok && action === 'in' && data.distance_km != null && isFinite(Number(data.distance_km))) {
-      text += ` · 📍 ${Number(data.distance_km).toFixed(2)} km from site`;
+    let msgText = data.msg || '';
+    if (!data.ok && msgText.startsWith('Outside allowed area')) {
+      msgText = 'Outside allowed area. You are not within the designated site range.';
+    }
+    let text = (data.ok ? '✅ ' : '❌ ') + msgText + (data.ts ? ` (${fmt(data.ts)})` : '');
+    if (data.ok && action === 'in' && LOCATION_ENABLED && locationPolicy.required) {
+      text += ' · 📍 Within range';
     }
     if (action === 'in' && lastWasAutoOut && data.ok) {
       text += ' (⚠️ You forgot to clock out last time. Please contact admin to verify!)';

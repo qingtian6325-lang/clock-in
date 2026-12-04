@@ -228,9 +228,8 @@ begin
       if v_dist_km > v_radius_km then
         return jsonb_build_object(
           'ok', false,
-          'msg', format('Outside allowed area (%s km from site; must be within %s km to clock in).', v_dist_km, v_radius_km),
-          'distance_km', v_dist_km,
-          'radius_km', v_radius_km
+          'msg', 'Outside allowed area. You are not within the designated site range.',
+          'in_range', false
         );
       end if;
     elsif v_comp_lat is not null and v_comp_lng is not null
@@ -250,7 +249,7 @@ begin
     'ok', true,
     'msg', v_label || ' successfully',
     'ts', v_ts,
-    'distance_km', v_dist_km
+    'in_range', case when p_action = 'in' and v_loc_required then true else null end
   );
 end;
 $$;
