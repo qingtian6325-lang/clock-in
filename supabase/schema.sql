@@ -49,13 +49,14 @@ create table if not exists records (
   note        text not null default ''
 );
 create index if not exists idx_records_emp on records(employee_id, id desc);
+create index if not exists idx_records_emp_ts on records(employee_id, ts desc, id desc);
 create index if not exists idx_records_ts on records(ts desc);
 
 -- clock-in/out GPS coordinates (nullable: older records have no location)
 alter table records add column if not exists lat double precision;
 alter table records add column if not exists lng double precision;
 
--- settings table (admin PIN, shift coverage, escalation contact etc.)
+-- settings table (admin PIN, shift coverage, escalation contact, location geofence etc.)
 create table if not exists settings (
   key   text primary key,
   value text not null
@@ -70,7 +71,12 @@ insert into settings(key, value) values
   ('escalation_name', 'Eric Chien'),
   ('escalation_designation', 'Manager'),
   ('escalation_contact', 'Eric_Chien@wiwynn.com'),
-  ('escalation_backup', 'N/A')
+  ('escalation_backup', 'N/A'),
+  ('company_lat', '1.6183056'),
+  ('company_lng', '103.52175'),
+  ('company_label', 'Company'),
+  ('company_radius_km', '5'),
+  ('location_required', 'true')
 on conflict (key) do nothing;
 
 alter table employees enable row level security;
@@ -118,7 +124,7 @@ end;
 $$;
 
 -- clock in/out by employee id (no PIN; only checks the employee exists and is active)
--- optionally records GPS coordinates sent by the clock-in page
+-- enforces GPS geofence on Clock In when settings.location_required <> 'false'; Clock Out is unrestricted
 drop function if exists clock(bigint, text, text);
 drop function if exists clock(bigint, text);
 create or replace function clock(
@@ -131,11 +137,18 @@ security definer
 set search_path = public
 as $$
 declare
-  v_last     text;
-  v_last_ts  timestamptz;
-  v_ts       timestamptz;
-  v_label    text;
-  v_past     text;
+  v_last         text;
+  v_last_ts      timestamptz;
+  v_ts           timestamptz;
+  v_label        text;
+  v_past         text;
+  v_loc_req_txt  text;
+  v_loc_required boolean := true;
+  v_comp_lat     double precision;
+  v_comp_lng     double precision;
+  v_radius_txt   text;
+  v_radius_km    double precision := 5;
+  v_dist_km      double precision := null;
 begin
   if p_action not in ('in', 'out') then
     return jsonb_build_object('ok', false, 'msg', 'Invalid action');
@@ -158,6 +171,10 @@ begin
   v_label := case when p_action = 'in' then 'Clocked in' else 'Clocked out' end;
   v_past := case when p_action = 'in' then 'clocked in' else 'clocked out' end;
 
+  if p_action = 'out' and v_last is null then
+    return jsonb_build_object('ok', false, 'msg', 'You have not clocked in yet. Please clock in first.');
+  end if;
+
   if v_last = p_action then
     return jsonb_build_object('ok', false, 'msg', 'You have already ' || v_past);
   end if;
@@ -171,10 +188,104 @@ begin
     );
   end if;
 
+  -- Server-side geofence verification (Clock In ONLY; Clock Out is never restricted)
+  select value into v_loc_req_txt from settings where key = 'location_required';
+  v_loc_required := coalesce(lower(nullif(btrim(v_loc_req_txt), '')), 'true') <> 'false';
+
+  select nullif(btrim(value), '')::double precision into v_comp_lat from settings where key = 'company_lat';
+  select nullif(btrim(value), '')::double precision into v_comp_lng from settings where key = 'company_lng';
+  select value into v_radius_txt from settings where key = 'company_radius_km';
+  begin
+    if v_radius_txt is not null and btrim(v_radius_txt) <> '' and v_radius_txt::double precision > 0 then
+      v_radius_km := v_radius_txt::double precision;
+    end if;
+  exception when others then
+    v_radius_km := 5;
+  end;
+
+  if p_action = 'in' then
+    if v_loc_required then
+      if v_comp_lat is null or v_comp_lng is null then
+        return jsonb_build_object(
+          'ok', false,
+          'msg', 'Company location is not configured. Please contact an administrator.'
+        );
+      end if;
+
+      if p_lat is null or p_lng is null
+         or p_lat < -90 or p_lat > 90 or p_lng < -180 or p_lng > 180 then
+        return jsonb_build_object(
+          'ok', false,
+          'msg', 'Location is required to clock in. Please enable GPS/Location access and try again.'
+        );
+      end if;
+
+      v_dist_km := round((6371 * acos(least(1, greatest(-1,
+        sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
+        cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
+      ))))::numeric, 2)::double precision;
+
+      if v_dist_km > v_radius_km then
+        return jsonb_build_object(
+          'ok', false,
+          'msg', format('Outside allowed area (%s km from site; must be within %s km to clock in).', v_dist_km, v_radius_km),
+          'distance_km', v_dist_km,
+          'radius_km', v_radius_km
+        );
+      end if;
+    elsif v_comp_lat is not null and v_comp_lng is not null
+          and p_lat is not null and p_lng is not null
+          and p_lat >= -90 and p_lat <= 90 and p_lng >= -180 and p_lng <= 180 then
+      v_dist_km := round((6371 * acos(least(1, greatest(-1,
+        sin(radians(v_comp_lat)) * sin(radians(p_lat)) +
+        cos(radians(v_comp_lat)) * cos(radians(p_lat)) * cos(radians(p_lng - v_comp_lng))
+      ))))::numeric, 2)::double precision;
+    end if;
+  end if;
+
   v_ts := now();
   insert into records(employee_id, action, ts, lat, lng)
   values (p_emp_id, p_action, v_ts, p_lat, p_lng);
-  return jsonb_build_object('ok', true, 'msg', v_label || ' successfully', 'ts', v_ts);
+  return jsonb_build_object(
+    'ok', true,
+    'msg', v_label || ' successfully',
+    'ts', v_ts,
+    'distance_km', v_dist_km
+  );
+end;
+$$;
+
+-- public read-only location policy (never exposes exact company coordinates)
+create or replace function location_policy()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_req_txt    text;
+  v_required   boolean := true;
+  v_radius_txt text;
+  v_radius_km  double precision := 5;
+begin
+  select value into v_req_txt from settings where key = 'location_required';
+  v_required := coalesce(lower(nullif(btrim(v_req_txt), '')), 'true') <> 'false';
+
+  select value into v_radius_txt from settings where key = 'company_radius_km';
+  begin
+    if v_radius_txt is not null and btrim(v_radius_txt) <> '' and v_radius_txt::double precision > 0 then
+      v_radius_km := v_radius_txt::double precision;
+    end if;
+  exception when others then
+    v_radius_km := 5;
+  end;
+
+  return jsonb_build_object(
+    'ok', true,
+    'required', v_required,
+    'radius_km', v_radius_km,
+    'clock_in_only', true
+  );
 end;
 $$;
 
@@ -523,10 +634,14 @@ security definer
 set search_path = public
 as $$
 declare
-  v_pin   text;
-  v_lat   text;
-  v_lng   text;
-  v_label text;
+  v_pin        text;
+  v_lat        text;
+  v_lng        text;
+  v_label      text;
+  v_radius_txt text;
+  v_radius_km  double precision := 5;
+  v_req_txt    text;
+  v_required   boolean := true;
 begin
   select value into v_pin from settings where key = 'admin_pin';
   if v_pin is null or p_admin_pin is distinct from v_pin then
@@ -536,20 +651,35 @@ begin
   select value into v_lat from settings where key = 'company_lat';
   select value into v_lng from settings where key = 'company_lng';
   select value into v_label from settings where key = 'company_label';
+  select value into v_radius_txt from settings where key = 'company_radius_km';
+  select value into v_req_txt from settings where key = 'location_required';
+
+  begin
+    if v_radius_txt is not null and btrim(v_radius_txt) <> '' and v_radius_txt::double precision > 0 then
+      v_radius_km := v_radius_txt::double precision;
+    end if;
+  exception when others then
+    v_radius_km := 5;
+  end;
+  v_required := coalesce(lower(nullif(btrim(v_req_txt), '')), 'true') <> 'false';
 
   return jsonb_build_object(
     'ok', true,
     'lat', case when v_lat is null or v_lat = '' then null else v_lat::double precision end,
     'lng', case when v_lng is null or v_lng = '' then null else v_lng::double precision end,
     'label', coalesce(v_label, ''),
-    'radius_km', 5
+    'radius_km', v_radius_km,
+    'location_required', v_required
   );
 end;
 $$;
 
 -- admin: set company location used for the out-of-range check (admin PIN verified server-side)
+drop function if exists admin_set_location(text, double precision, double precision, text);
+drop function if exists admin_set_location(text, double precision, double precision, text, double precision);
 create or replace function admin_set_location(
-  p_admin_pin text, p_lat double precision, p_lng double precision, p_label text
+  p_admin_pin text, p_lat double precision, p_lng double precision, p_label text,
+  p_radius_km double precision default null
 )
 returns jsonb
 language plpgsql
@@ -557,7 +687,9 @@ security definer
 set search_path = public
 as $$
 declare
-  v_pin text;
+  v_pin        text;
+  v_radius_txt text;
+  v_radius_km  double precision := 5;
 begin
   select value into v_pin from settings where key = 'admin_pin';
   if v_pin is null or p_admin_pin is distinct from v_pin then
@@ -569,22 +701,42 @@ begin
     return jsonb_build_object('ok', false, 'msg', 'Invalid coordinates');
   end if;
 
+  if p_radius_km is not null and (p_radius_km <= 0 or p_radius_km > 500) then
+    return jsonb_build_object('ok', false, 'msg', 'Invalid radius (must be > 0 and <= 500 km)');
+  end if;
+
   insert into settings(key, value) values
     ('company_lat', p_lat::text),
     ('company_lng', p_lng::text),
     ('company_label', coalesce(btrim(p_label), ''))
   on conflict (key) do update set value = excluded.value;
 
+  if p_radius_km is not null then
+    insert into settings(key, value) values ('company_radius_km', p_radius_km::text)
+    on conflict (key) do update set value = excluded.value;
+    v_radius_km := p_radius_km;
+  else
+    select value into v_radius_txt from settings where key = 'company_radius_km';
+    begin
+      if v_radius_txt is not null and btrim(v_radius_txt) <> '' and v_radius_txt::double precision > 0 then
+        v_radius_km := v_radius_txt::double precision;
+      end if;
+    exception when others then
+      v_radius_km := 5;
+    end;
+  end if;
+
   return jsonb_build_object(
     'ok', true, 'msg', 'Company location updated',
-    'lat', p_lat, 'lng', p_lng, 'label', coalesce(btrim(p_label), '')
+    'lat', p_lat, 'lng', p_lng, 'label', coalesce(btrim(p_label), ''),
+    'radius_km', v_radius_km
   );
 end;
 $$;
 
--- admin: clock records outside the 5 km radius around the company location
--- records without GPS location (e.g. permission denied) are treated as out of range;
--- backfilled records are excluded
+-- admin: Clock In records outside the configured radius around the company location
+-- Clock Out, backfilled, and auto clock-out records are excluded;
+-- Clock In records without GPS location are treated as out of range
 -- (admin PIN verified server-side; distance computed with the haversine formula)
 create or replace function admin_out_of_range(p_admin_pin text, p_limit int default 500)
 returns jsonb
@@ -593,39 +745,56 @@ security definer
 set search_path = public
 as $$
 declare
-  v_pin text;
-  v_lat double precision;
-  v_lng double precision;
+  v_pin        text;
+  v_lat        double precision;
+  v_lng        double precision;
+  v_radius_txt text;
+  v_radius_km  double precision := 5;
 begin
   select value into v_pin from settings where key = 'admin_pin';
   if v_pin is null or p_admin_pin is distinct from v_pin then
     return jsonb_build_object('ok', false, 'msg', 'Incorrect admin PIN');
   end if;
 
-  select nullif(value, '')::double precision into v_lat from settings where key = 'company_lat';
-  select nullif(value, '')::double precision into v_lng from settings where key = 'company_lng';
+  select nullif(btrim(value), '')::double precision into v_lat from settings where key = 'company_lat';
+  select nullif(btrim(value), '')::double precision into v_lng from settings where key = 'company_lng';
   if v_lat is null or v_lng is null then
     return jsonb_build_object('ok', false, 'msg', 'Company location not set');
   end if;
 
-  return jsonb_build_object('ok', true, 'radius_km', 5, 'records', (
-    select coalesce(jsonb_agg(t order by t.id desc), '[]'::jsonb)
+  select value into v_radius_txt from settings where key = 'company_radius_km';
+  begin
+    if v_radius_txt is not null and btrim(v_radius_txt) <> '' and v_radius_txt::double precision > 0 then
+      v_radius_km := v_radius_txt::double precision;
+    end if;
+  exception when others then
+    v_radius_km := 5;
+  end;
+
+  return jsonb_build_object('ok', true, 'radius_km', v_radius_km, 'records', (
+    select coalesce(jsonb_agg(s order by s.ts desc, s.id desc), '[]'::jsonb)
     from (
-      select r.id, e.staff_id, e.name, e.labor_type, r.action, r.ts,
-             r.lat, r.lng,
-             case
-               when r.lat is null or r.lng is null then null
-               else round((6371 * acos(least(1, greatest(-1,
-                 sin(radians(v_lat)) * sin(radians(r.lat)) +
-                 cos(radians(v_lat)) * cos(radians(r.lat)) * cos(radians(r.lng - v_lng))
-               ))))::numeric, 2)
-             end as distance_km
-      from records r
-      join employees e on e.id = r.employee_id
-      where r.note is distinct from 'backfilled by admin'
-    ) t
-    where t.distance_km is null or t.distance_km > 5
-    limit p_limit
+      select t.*
+      from (
+        select r.id, e.staff_id, e.name, e.labor_type, r.action, r.ts,
+               r.lat, r.lng,
+               case
+                 when r.lat is null or r.lng is null then null
+                 else round((6371 * acos(least(1, greatest(-1,
+                   sin(radians(v_lat)) * sin(radians(r.lat)) +
+                   cos(radians(v_lat)) * cos(radians(r.lat)) * cos(radians(r.lng - v_lng))
+                 ))))::numeric, 2)
+               end as distance_km
+        from records r
+        join employees e on e.id = r.employee_id
+        where r.action = 'in'
+          and coalesce(r.note, '') not ilike '%backfilled by admin%'
+          and coalesce(r.note, '') not ilike '%auto clock-out%'
+      ) t
+      where t.distance_km is null or t.distance_km > v_radius_km
+      order by t.ts desc, t.id desc
+      limit p_limit
+    ) s
   ));
 end;
 $$;
@@ -842,6 +1011,7 @@ $$;
 
 -- allow anonymous calls (each function verifies permissions internally)
 grant execute on function clock(bigint, text, double precision, double precision) to anon, authenticated;
+grant execute on function location_policy() to anon, authenticated;
 grant execute on function my_records(bigint) to anon, authenticated;
 grant execute on function lookup_employee(text) to anon, authenticated;
 grant execute on function admin_records(text, int) to anon, authenticated;
@@ -850,7 +1020,7 @@ grant execute on function admin_add_record(text, bigint, text, text) to anon, au
 grant execute on function admin_list_employees(text) to anon, authenticated;
 grant execute on function admin_edit_employee(text, bigint, text, text, text, boolean, text, int, boolean) to anon, authenticated;
 grant execute on function admin_get_location(text) to anon, authenticated;
-grant execute on function admin_set_location(text, double precision, double precision, text) to anon, authenticated;
+grant execute on function admin_set_location(text, double precision, double precision, text, double precision) to anon, authenticated;
 grant execute on function admin_out_of_range(text, int) to anon, authenticated;
 grant execute on function admin_update_record_location(text, bigint, double precision, double precision) to anon, authenticated;
 grant execute on function admin_delete_record(text, bigint) to anon, authenticated;

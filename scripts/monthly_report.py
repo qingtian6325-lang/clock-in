@@ -28,6 +28,7 @@ Environment variables:
   REPORT_MONTH          manually specify month YYYY-MM (for testing; forces a run)
 """
 
+import html as html_lib
 import os
 import smtplib
 import sys
@@ -63,9 +64,14 @@ REPORT_CC = [e.strip() for e in os.environ.get("REPORT_CC", "").split(",") if e.
 TZ = ZoneInfo(os.environ.get("APP_TZ") or "Asia/Kuala_Lumpur")
 
 NA = "NA"
+MISS_CLOCK = "Miss Clock"
 # Night shift: a clock-out before this hour (MYT) belongs to the previous
 # calendar day if that day has a clock-in but no clock-out yet.
 NIGHT_OUT_CUTOFF_HOUR = 12
+
+
+def is_unverified_auto_out(note):
+    return bool(note and "auto clock-out" in note and "edited" not in note)
 
 
 # ---------- date helpers ----------
@@ -93,15 +99,38 @@ def month_days(year, month):
 
 # ---------- data fetching ----------
 
-def sb_get(path, params):
+def sb_get(path, params, headers_extra=None):
+    headers = {"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}"}
+    if headers_extra:
+        headers.update(headers_extra)
     r = requests.get(
         f"{SUPABASE_URL}/rest/v1/{path}",
         params=params,
-        headers={"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}"},
+        headers=headers,
         timeout=30,
     )
     r.raise_for_status()
     return r.json()
+
+
+def sb_get_all(path, params, page_size=1000):
+    """Fetch all rows from Supabase PostgREST using Range pagination (avoids 1000-row cap)."""
+    out = []
+    offset = 0
+    base_params = {k: v for k, v in params.items() if k != "limit"}
+    while True:
+        batch = sb_get(
+            path,
+            base_params,
+            headers_extra={"Range-Unit": "items", "Range": f"{offset}-{offset + page_size - 1}"},
+        )
+        if not batch:
+            break
+        out.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return out
 
 
 def fetch_data(year, month):
@@ -121,14 +150,13 @@ def fetch_data(year, month):
     start_utc = (datetime(year, month, 1, tzinfo=TZ) - timedelta(hours=16)).astimezone(timezone.utc)
     end_utc = (datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=TZ)
                + timedelta(hours=20)).astimezone(timezone.utc)
-    employees = sb_get("employees", {
+    employees = sb_get_all("employees", {
         "select": "id,name,staff_id,labor_type", "active": "eq.true", "order": "name",
     })
-    records = sb_get("records", {
+    records = sb_get_all("records", {
         "select": "id,employee_id,action,ts,note",
         "and": f"(ts.gte.{start_utc.isoformat()},ts.lt.{end_utc.isoformat()})",
         "order": "ts.asc,id.asc",
-        "limit": "50000",
     })
     return employees, records
 
@@ -173,16 +201,23 @@ def calc_hours(in_dt, out_dt, note=""):
     return round(wh, 1), ot
 
 
-def build_dashboard(employees, records, year, month):
-    """One row per employee; per day: clock-in time, clock-out time.
+def build_dashboard(employees, records, year, month, now_utc=None):
+    """One row per employee; per day: clock-in time, clock-out time, WH, OT.
 
     Pairs In -> Out chronologically per employee first (up to 20h span),
-    then attributes each shift to the calendar date of its Clock In (MYT).
-    This prevents cross-month or orphan morning Outs from ever polluting
-    the current day's night shift.
+    then attributes each shift to the calendar date of its Clock In (MYT),
+    or Clock Out date for orphan Missing-In punches.
+
+    Miss Clock rules:
+    - Unverified 14h auto clock-out: In = actual, Out/WH/OT = 'Miss Clock' (not counted in WH/OT)
+    - Missing Out (another In follows, or open In > 14h): In = actual, Out/WH/OT = 'Miss Clock'
+    - Missing In (orphan Out with no paired In within 20h): In = 'Miss Clock', Out = actual, WH/OT = 'Miss Clock'
+    - Currently working (open In <= 14h as latest punch): In = actual, Out/WH/OT = 'NA'
     """
     days = month_days(year, month)
     max_shift = timedelta(hours=20)
+    limit_14h = timedelta(hours=14)
+    now_ref = now_utc or datetime.now(timezone.utc)
 
     per_emp = {
         e["id"]: {
@@ -206,68 +241,123 @@ def build_dashboard(employees, records, year, month):
         open_shift = None
         for r in info["recs"]:
             raw = datetime.fromisoformat(r["ts"])
+            if raw.tzinfo is None:
+                raw = raw.replace(tzinfo=timezone.utc)
             local = raw.astimezone(TZ)
             act = r.get("action")
+            note = r.get("note") or ""
             if act == "in":
                 if open_shift is not None:
+                    open_shift["miss"] = "missing_out"
                     shifts.append(open_shift)
-                open_shift = {"in": local, "in_raw": raw, "out": None, "out_raw": None, "out_note": ""}
+                open_shift = {
+                    "in": local, "in_raw": raw,
+                    "out": None, "out_raw": None, "out_note": "",
+                    "miss": None, "day_date": local.date(),
+                }
             elif act == "out":
                 if open_shift is not None and raw > open_shift["in_raw"] and (raw - open_shift["in_raw"]) <= max_shift:
                     open_shift["out"] = local
                     open_shift["out_raw"] = raw
-                    open_shift["out_note"] = r.get("note") or ""
+                    open_shift["out_note"] = note
+                    if is_unverified_auto_out(note):
+                        open_shift["miss"] = "auto_14h"
                     shifts.append(open_shift)
                     open_shift = None
-                elif shifts:
-                    last = shifts[-1]
-                    if raw > last["in_raw"] and (raw - last["in_raw"]) <= max_shift:
-                        last["out"] = local
-                        last["out_raw"] = raw
-                        last["out_note"] = r.get("note") or ""
+                else:
+                    if open_shift is not None:
+                        open_shift["miss"] = "missing_out"
+                        shifts.append(open_shift)
+                        open_shift = None
+                    # Orphan Clock Out (no matching Clock In within 20h) -> Missing In
+                    shifts.append({
+                        "in": None, "in_raw": None,
+                        "out": local, "out_raw": raw, "out_note": note,
+                        "miss": "missing_in", "day_date": local.date(),
+                    })
         if open_shift is not None:
+            if (now_ref - open_shift["in_raw"]) > limit_14h:
+                open_shift["miss"] = "missing_out"
             shifts.append(open_shift)
 
         for s in shifts:
-            in_date = s["in"].date()
-            if in_date.year != year or in_date.month != month:
+            day_date = s["day_date"]
+            if day_date.year != year or day_date.month != month:
                 continue
-            key = in_date.isoformat()
+            key = day_date.isoformat()
             existing = info["days"].get(key)
             if existing is None:
-                info["days"][key] = {"in": s["in"], "in_raw": s["in_raw"], "out": s["out"], "out_note": s["out_note"]}
+                info["days"][key] = dict(s)
+            elif existing["in"] is None and s["in"] is not None:
+                # Prefer a shift with a real Clock In over an orphan morning Out on the same date
+                info["days"][key] = dict(s)
+            elif existing["in"] is not None and s["in"] is None:
+                # Keep existing shift with Clock In
+                pass
             else:
                 if existing["out"] is None and s["out"] is not None:
-                    info["days"][key] = {"in": s["in"], "in_raw": s["in_raw"], "out": s["out"], "out_note": s["out_note"]}
+                    info["days"][key] = dict(s)
                 elif existing["out"] is not None and s["out"] is not None:
-                    same_day_split = (existing["out"].date() == in_date and s["out"].date() == in_date)
-                    if same_day_split:
-                        existing["out"] = s["out"]
-                        existing["out_note"] = s["out_note"]
-                    elif (s["out"] - s["in"]) > (existing["out"] - existing["in"]):
-                        info["days"][key] = {"in": s["in"], "in_raw": s["in_raw"], "out": s["out"], "out_note": s["out_note"]}
+                    if existing["miss"] is not None and s["miss"] is None:
+                        info["days"][key] = dict(s)
+                    elif existing["miss"] is None and s["miss"] is None:
+                        same_day_split = (existing["out"].date() == day_date and s["out"].date() == day_date)
+                        if same_day_split:
+                            existing["out"] = s["out"]
+                            existing["out_note"] = s["out_note"]
+                        elif (s["out"] - s["in"]) > (existing["out"] - existing["in"]):
+                            info["days"][key] = dict(s)
 
     rows = []
     for eid, info in per_emp.items():
-        cells = {}  # day_iso -> dict(in, out, wh, ot)
+        cells = {}  # day_iso -> dict(in, out, wh, ot, miss, miss_type)
         days_present = 0
-        total_wh = 0
-        total_ot = 0
+        miss_count = 0
+        miss_dates = []
+        total_wh = 0.0
+        total_ot = 0.0
         for day in days:
             key = day.isoformat()
-            d = info["days"].get(key, {"in": None, "out": None})
-            cell = {"in": NA, "out": NA, "wh": NA, "ot": NA}
-            if d["in"]:
-                days_present += 1
-                cell["in"] = fmt_time(d["in"])
-                if d["out"] and d["out"] > d["in"]:
-                    cell["out"] = fmt_time(d["out"])
-                    wh, ot = calc_hours(d["in"], d["out"], d.get("out_note", ""))
-                    if wh is not None:
-                        cell["wh"] = wh
-                        cell["ot"] = ot
-                        total_wh += wh
-                        total_ot += ot
+            day_label = f"{day.day}-{day.strftime('%b')}"
+            d = info["days"].get(key)
+            cell = {"in": NA, "out": NA, "wh": NA, "ot": NA, "miss": False, "miss_type": None}
+            if d:
+                miss_type = d.get("miss")
+                if miss_type in ("auto_14h", "missing_out"):
+                    days_present += 1
+                    miss_count += 1
+                    miss_dates.append(day_label)
+                    cell = {
+                        "in": fmt_time(d["in"]),
+                        "out": MISS_CLOCK,
+                        "wh": MISS_CLOCK,
+                        "ot": MISS_CLOCK,
+                        "miss": True,
+                        "miss_type": miss_type,
+                    }
+                elif miss_type == "missing_in":
+                    days_present += 1
+                    miss_count += 1
+                    miss_dates.append(day_label)
+                    cell = {
+                        "in": MISS_CLOCK,
+                        "out": fmt_time(d["out"]),
+                        "wh": MISS_CLOCK,
+                        "ot": MISS_CLOCK,
+                        "miss": True,
+                        "miss_type": "missing_in",
+                    }
+                elif d["in"]:
+                    days_present += 1
+                    cell["in"] = fmt_time(d["in"])
+                    if d["out"] and d["out"] > d["in"]:
+                        cell["out"] = fmt_time(d["out"])
+                        wh, ot = calc_hours(d["in"], d["out"], d.get("out_note", ""))
+                        if wh is not None:
+                            cell["wh"] = wh
+                            cell["ot"] = ot
+                            total_wh += wh
+                            total_ot += ot
             cells[key] = cell
         rows.append({
             "staff_id": info["staff_id"],
@@ -275,6 +365,8 @@ def build_dashboard(employees, records, year, month):
             "labor_type": info["labor_type"],
             "cells": cells,
             "days_present": days_present,
+            "miss_count": miss_count,
+            "miss_dates": miss_dates,
             "total_wh": round(total_wh, 1),
             "total_ot": round(total_ot, 1),
         })
@@ -294,11 +386,13 @@ def render_xlsx(year, month, days, rows, path):
     hdr_fill = PatternFill("solid", fgColor="FF1F4E79")
     sub_fill = PatternFill("solid", fgColor="FFD9E2F3")
     zebra_fill = PatternFill("solid", fgColor="FFF8FAFC")
+    miss_fill = PatternFill("solid", fgColor="FFFEE2E2")
     hdr_font = Font(bold=True, color="FFFFFF", size=11)
     sub_font = Font(bold=True, color="0F172A", size=9.5)
     data_font = Font(color="0F172A", size=10)
     na_font = Font(color="94A3B8", size=10)
     ot_font = Font(bold=True, color="1D4ED8", size=10)
+    miss_font = Font(bold=True, color="B91C1C", size=10)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
     left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
@@ -356,19 +450,26 @@ def render_xlsx(year, month, days, rows, path):
         for i, day in enumerate(days):
             cell = r["cells"][day.isoformat()]
             base = 4 + i * 4
-            has_in = cell["in"] != NA
-            vals = [cell["in"], cell["out"], cell["wh"], cell["ot"]] if has_in else [NA, NA, NA, NA]
+            has_activity = cell["in"] != NA or cell["out"] != NA
+            vals = [cell["in"], cell["out"], cell["wh"], cell["ot"]] if has_activity else [NA, NA, NA, NA]
             for j, v in enumerate(vals):
                 cc = ws.cell(row=excel_row, column=base + j, value=v)
                 cc.alignment = center
-                if v == NA:
+                if v == MISS_CLOCK:
+                    cc.font = miss_font
+                    cc.fill = miss_fill
+                elif v == NA:
                     cc.font = na_font
+                    if is_alt:
+                        cc.fill = zebra_fill
                 elif j == 3 and isinstance(v, (int, float)) and v > 0:
                     cc.font = ot_font
+                    if is_alt:
+                        cc.fill = zebra_fill
                 else:
                     cc.font = data_font
-                if is_alt:
-                    cc.fill = zebra_fill
+                    if is_alt:
+                        cc.fill = zebra_fill
         ws.row_dimensions[excel_row].height = 28 if len(r["name"]) > 24 else 20
 
     # Borders on table cells (rows 2..lastRow)
@@ -381,7 +482,7 @@ def render_xlsx(year, month, days, rows, path):
     ws.column_dimensions["B"].width = 14
     ws.column_dimensions["C"].width = 26
     for i in range(len(days)):
-        for j, w in enumerate((14, 14, 12, 8)):
+        for j, w in enumerate((14, 14, 12, 11)):
             ws.column_dimensions[get_column_letter(4 + i * 4 + j)].width = w
     ws.freeze_panes = "D4"
 
@@ -399,6 +500,74 @@ def render_xlsx(year, month, days, rows, path):
     ws.page_margins.header = 0.15
     ws.page_margins.footer = 0.2
     ws.oddFooter.right.text = "Page &P of &N"
+
+    # ---- Sheet 2: Summary ----
+    ws_sum = wb.create_sheet(title="Summary")
+    sum_headers = [
+        "DL/IDL", "ID", "Name", "Days Present", "Miss Clock",
+        "Total Working Hours", "Total OT", "Miss Clock Dates",
+    ]
+    ws_sum.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(sum_headers))
+    st = ws_sum.cell(row=1, column=1, value=f"Attendance Summary - {date(year, month, 1).strftime('%B %Y')}")
+    st.font = Font(bold=True, size=13, color="1F4E79")
+    st.alignment = Alignment(horizontal="left", vertical="center")
+    ws_sum.row_dimensions[1].height = 28
+
+    for ci, h in enumerate(sum_headers, start=1):
+        cc = ws_sum.cell(row=2, column=ci, value=h)
+        cc.font = hdr_font
+        cc.fill = hdr_fill
+        cc.alignment = center
+    ws_sum.row_dimensions[2].height = 24
+
+    for ri, r in enumerate(rows):
+        row_i = 3 + ri
+        is_alt = ri % 2 == 1
+        miss_cnt = r.get("miss_count", 0)
+        miss_dates_str = ", ".join(r.get("miss_dates") or []) if miss_cnt > 0 else "-"
+        vals = [
+            r["labor_type"] or NA,
+            r["staff_id"],
+            r["name"],
+            r["days_present"],
+            miss_cnt,
+            r["total_wh"],
+            r["total_ot"],
+            miss_dates_str,
+        ]
+        for ci, v in enumerate(vals, start=1):
+            cc = ws_sum.cell(row=row_i, column=ci, value=v)
+            cc.alignment = left_align if ci in (3, 8) else center
+            if ci in (5, 8) and miss_cnt > 0:
+                cc.font = miss_font
+                cc.fill = miss_fill
+            elif v == NA:
+                cc.font = na_font
+                if is_alt:
+                    cc.fill = zebra_fill
+            elif ci == 7 and isinstance(v, (int, float)) and v > 0:
+                cc.font = ot_font
+                if is_alt:
+                    cc.fill = zebra_fill
+            else:
+                cc.font = data_font
+                if is_alt:
+                    cc.fill = zebra_fill
+        ws_sum.row_dimensions[row_i].height = 28 if (len(r["name"]) > 24 or len(miss_dates_str) > 36) else 20
+
+    for row in ws_sum.iter_rows(min_row=2, max_row=2 + len(rows), min_col=1, max_col=len(sum_headers)):
+        for cell in row:
+            cell.border = border
+
+    for col_l, w in zip(["A", "B", "C", "D", "E", "F", "G", "H"], [10, 14, 26, 14, 13, 20, 12, 34]):
+        ws_sum.column_dimensions[col_l].width = w
+    ws_sum.freeze_panes = "A3"
+    ws_sum.page_setup.orientation = ws_sum.ORIENTATION_LANDSCAPE
+    ws_sum.page_setup.paperSize = ws_sum.PAPERSIZE_A4
+    ws_sum.page_setup.fitToWidth = 1
+    ws_sum.page_setup.fitToHeight = 0
+    ws_sum.sheet_properties.pageSetUpPr.fitToPage = True
+    ws_sum.print_title_rows = "1:2"
 
     wb.save(path)
     return title
@@ -453,6 +622,8 @@ def render_pdf(year, month, days, rows, path):
     c_dark = colors.HexColor("#0F172A")
     c_mute = colors.HexColor("#94A3B8")
     c_ot = colors.HexColor("#1D4ED8")
+    c_miss_bg = colors.HexColor("#FEE2E2")
+    c_miss_fg = colors.HexColor("#B91C1C")
     c_grid = colors.HexColor("#CBD5E1")
     c_sep = colors.HexColor("#64748B")
 
@@ -477,10 +648,10 @@ def render_pdf(year, month, days, rows, path):
     story = []
 
     # ---- Part 1: Monthly Summary ----
-    sum_widths = [75, 120, usable_w - 515, 100, 120, 100]
+    sum_widths = [65, 105, 246.89, 90, 85, 120, 90]
     sum_data = [
-        [f"Monthly Summary ({len(rows)} Employees)", "", "", "", "", ""],
-        ["DL/IDL", "ID", "Name", "Days Present", "Total Working Hours", "Total OT"],
+        [f"Monthly Summary ({len(rows)} Employees)", "", "", "", "", "", ""],
+        ["DL/IDL", "ID", "Name", "Days Present", "Miss Clock", "Total Working Hours", "Total OT"],
     ]
     sum_style = [
         ("SPAN", (0, 0), (-1, 0)),
@@ -509,18 +680,20 @@ def render_pdf(year, month, days, rows, path):
         ("BOX", (0, 1), (-1, -1), 0.75, c_sep),
     ]
     if not rows:
-        sum_data.append(["No employee records for this month.", "", "", "", "", ""])
+        sum_data.append(["No employee records for this month.", "", "", "", "", "", ""])
         sum_style.append(("SPAN", (0, 2), (-1, 2)))
         sum_style.append(("TEXTCOLOR", (0, 2), (-1, 2), c_mute))
     else:
         for idx, r in enumerate(rows):
             row_i = 2 + idx
             labor = r["labor_type"] or NA
+            miss_cnt = r.get("miss_count", 0)
             sum_data.append([
                 labor,
                 r["staff_id"] or "-",
                 Paragraph(xml_escape(r["name"]), name_style_sum),
                 str(r["days_present"]),
+                str(miss_cnt),
                 str(r["total_wh"]),
                 str(r["total_ot"]),
             ])
@@ -528,9 +701,13 @@ def render_pdf(year, month, days, rows, path):
                 sum_style.append(("BACKGROUND", (0, row_i), (-1, row_i), c_zebra))
             if labor == NA:
                 sum_style.append(("TEXTCOLOR", (0, row_i), (0, row_i), c_mute))
+            if miss_cnt > 0:
+                sum_style.append(("BACKGROUND", (4, row_i), (4, row_i), c_miss_bg))
+                sum_style.append(("TEXTCOLOR", (4, row_i), (4, row_i), c_miss_fg))
+                sum_style.append(("FONTNAME", (4, row_i), (4, row_i), "Helvetica-Bold"))
             if r["total_ot"] > 0:
-                sum_style.append(("TEXTCOLOR", (5, row_i), (5, row_i), c_ot))
-                sum_style.append(("FONTNAME", (5, row_i), (5, row_i), "Helvetica-Bold"))
+                sum_style.append(("TEXTCOLOR", (6, row_i), (6, row_i), c_ot))
+                sum_style.append(("FONTNAME", (6, row_i), (6, row_i), "Helvetica-Bold"))
 
     sum_table = Table(sum_data, colWidths=sum_widths, repeatRows=2, hAlign="LEFT")
     sum_table.setStyle(TableStyle(sum_style))
@@ -627,16 +804,33 @@ def render_pdf(year, month, days, rows, path):
                 for di, d in enumerate(chunk):
                     base = 3 + di * 4
                     cell = r["cells"][d.isoformat()]
-                    has_in = cell["in"] != NA
-                    vals = [cell["in"], cell["out"], cell["wh"], cell["ot"]] if has_in else [NA, NA, NA, NA]
-                    for j, v in enumerate(vals):
-                        col_i = base + j
-                        row_cells.append(str(v))
-                        if v == NA:
-                            tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_mute))
-                        elif j == 3 and isinstance(v, (int, float)) and v > 0:
-                            tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_ot))
-                            tbl_style.append(("FONTNAME", (col_i, row_i), (col_i, row_i), "Helvetica-Bold"))
+                    if cell.get("miss"):
+                        in_v = str(cell["in"])
+                        out_v = str(cell["out"])
+                        row_cells.extend([in_v, out_v, MISS_CLOCK, ""])
+                        if in_v == MISS_CLOCK:
+                            tbl_style.append(("BACKGROUND", (base, row_i), (base, row_i), c_miss_bg))
+                            tbl_style.append(("TEXTCOLOR", (base, row_i), (base, row_i), c_miss_fg))
+                            tbl_style.append(("FONTNAME", (base, row_i), (base, row_i), "Helvetica-Bold"))
+                        if out_v == MISS_CLOCK:
+                            tbl_style.append(("BACKGROUND", (base + 1, row_i), (base + 1, row_i), c_miss_bg))
+                            tbl_style.append(("TEXTCOLOR", (base + 1, row_i), (base + 1, row_i), c_miss_fg))
+                            tbl_style.append(("FONTNAME", (base + 1, row_i), (base + 1, row_i), "Helvetica-Bold"))
+                        tbl_style.append(("SPAN", (base + 2, row_i), (base + 3, row_i)))
+                        tbl_style.append(("BACKGROUND", (base + 2, row_i), (base + 3, row_i), c_miss_bg))
+                        tbl_style.append(("TEXTCOLOR", (base + 2, row_i), (base + 3, row_i), c_miss_fg))
+                        tbl_style.append(("FONTNAME", (base + 2, row_i), (base + 3, row_i), "Helvetica-Bold"))
+                    else:
+                        has_activity = cell["in"] != NA or cell["out"] != NA
+                        vals = [cell["in"], cell["out"], cell["wh"], cell["ot"]] if has_activity else [NA, NA, NA, NA]
+                        for j, v in enumerate(vals):
+                            col_i = base + j
+                            row_cells.append(str(v))
+                            if v == NA:
+                                tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_mute))
+                            elif j == 3 and isinstance(v, (int, float)) and v > 0:
+                                tbl_style.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), c_ot))
+                                tbl_style.append(("FONTNAME", (col_i, row_i), (col_i, row_i), "Helvetica-Bold"))
                 tbl_data.append(row_cells)
 
         col_widths = left_w + day_w * n_days
@@ -652,21 +846,56 @@ def render_pdf(year, month, days, rows, path):
 
 
 def render_html(title, rows):
-    body_rows = "\n".join(
-        f"<tr><td>{r['labor_type'] or NA}</td>"
-        f"<td>{r['staff_id']}</td><td>{r['name']}</td><td>{r['days_present']}</td>"
-        f"<td>{r['total_wh']}</td><td>{r['total_ot']}</td></tr>"
-        for r in rows
-    ) or '<tr><td colspan="6">No records this month</td></tr>'
+    esc = lambda s: html_lib.escape(str(s if s is not None else ""))
+    missed_emps = [r for r in rows if r.get("miss_count", 0) > 0]
+    alert_html = ""
+    if missed_emps:
+        total_miss = sum(r["miss_count"] for r in missed_emps)
+        items = "\n".join(
+            f"<li><b>{esc(r['name'])}</b> ({esc(r['staff_id'] or '-')}) — "
+            f"<b>{r['miss_count']}</b> Miss Clock ({esc(', '.join(r.get('miss_dates') or []))})</li>"
+            for r in missed_emps
+        )
+        alert_html = f"""\
+<div style="background:#FEE2E2;border:1px solid #FCA5A5;border-radius:8px;padding:12px 16px;margin:14px 0;color:#991B1B;">
+  <div style="font-weight:bold;font-size:15px;margin-bottom:6px;">⚠️ Miss Clock Alert ({total_miss} issue(s) across {len(missed_emps)} employee(s))</div>
+  <ul style="margin:0;padding-left:20px;line-height:1.6;">
+    {items}
+  </ul>
+  <div style="font-size:12px;margin-top:6px;">Working Hours and OT for Miss Clock days are excluded until verified and edited in the Admin Console.</div>
+</div>"""
+
+    row_htmls = []
+    for r in rows:
+        miss_cnt = r.get("miss_count", 0)
+        if miss_cnt > 0:
+            dates_str = ", ".join(r.get("miss_dates") or [])
+            miss_td = (
+                f'<td style="background:#FEE2E2;color:#B91C1C;font-weight:bold;text-align:center;">'
+                f'{miss_cnt} ({esc(dates_str)})</td>'
+            )
+        else:
+            miss_td = '<td style="text-align:center;">0</td>'
+        row_htmls.append(
+            f"<tr><td style='text-align:center;'>{esc(r['labor_type'] or NA)}</td>"
+            f"<td style='text-align:center;'>{esc(r['staff_id'])}</td>"
+            f"<td>{esc(r['name'])}</td>"
+            f"<td style='text-align:center;'>{r['days_present']}</td>"
+            f"{miss_td}"
+            f"<td style='text-align:center;'>{r['total_wh']}</td>"
+            f"<td style='text-align:center;'>{r['total_ot']}</td></tr>"
+        )
+    body_rows = "\n".join(row_htmls) or '<tr><td colspan="7" style="text-align:center;">No records this month</td></tr>'
     return f"""\
-<html><body style="font-family:sans-serif">
-<h2>📋 {title}</h2>
+<html><body style="font-family:sans-serif;color:#0F172A;">
+<h2>📋 {esc(title)}</h2>
 <p>See the attached Excel and PDF files for the full daily breakdown.</p>
-<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse">
-<tr style="background:#f0f0f0"><th>DL/IDL</th><th>ID</th><th>Name</th><th>Days Present</th><th>Total Working Hours</th><th>Total OT</th></tr>
+{alert_html}
+<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;border-color:#CBD5E1;">
+<tr style="background:#1F4E79;color:#FFFFFF;"><th>DL/IDL</th><th>ID</th><th>Name</th><th>Days Present</th><th>Miss Clock</th><th>Total Working Hours</th><th>Total OT</th></tr>
 {body_rows}
 </table>
-<p style="color:#888;font-size:12px">Generated automatically by the attendance system. Please do not reply.</p>
+<p style="color:#888;font-size:12px;margin-top:14px;">Generated automatically by the attendance system. Please do not reply.</p>
 </body></html>"""
 
 

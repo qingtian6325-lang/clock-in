@@ -30,41 +30,50 @@ Start of month → GitHub Actions → generate report → Gmail to designated in
 - ✅ Clock In / Clock Out (type staff ID, name appears automatically)
 - ✅ 🟢 **On-site now** panel — shows who is currently clocked in (names only,
   auto-refreshes every minute), so everyone can see who is around
-- ✅ Admin page: view all records, add/edit employees, **backfill missed clock-ins**, export Excel
+- ✅ 📊 **Live Shift Coverage (`coverage.html`)** — public read-only shift coverage
+  and escalation board with automatic Shift Lead priority (`IDL > DL`) and one-click Teams copy
+- ✅ 📍 **GPS Geofence (Clock In only)** — requires fresh GPS within **5 km** (configurable via `company_radius_km` & `location_required`) for Clock In, with automatic high-accuracy → Wi-Fi/cell fallback indoors; **Clock Out is unrestricted**
+- ✅ Admin page: view all records, add/edit employees, **backfill missed clock-ins**, **⚠️ Missed Punches** review panel, **📍 Out-of-Range Check-ins**, export Excel & PDF
+- ✅ Automatic **`Miss Clock`** flagging (red highlight `#FEE2E2` / `#B91C1C`) across Admin Records, Raw Export (`Status` column), Excel Dashboard (`Dashboard` + `Summary` sheets), PDF Dashboard, and Email reports (with top `⚠️ Miss Clock Alert`)
 - ✅ Night-shift support (e.g. 8 PM in → 5 AM out counts as the same day)
-- ✅ On the 1st of each month at 08:30 (MYT), auto-generates the attendance dashboard
-  (days present + daily in/out times, working hours & OT hours in Excel) and emails it
-- ✅ Admin can email the dashboard for any month to any address from the admin page
-- ⏸️ Location tracking (**currently disabled**): when enabled, every clock-in/out
-  records the employee's GPS coordinates; the admin page flags check-ins made
-  outside the 5 km radius around the company location, showing staff details,
-  time, distance and coordinates (click a coordinate to open Google Maps),
-  with Excel export; the admin can correct an out-of-range record's GPS location
+- ✅ On the 1st of each month at **08:15 (MYT)**, auto-generates the attendance dashboard
+  (**Excel + PDF**, with daily in/out, working hours, OT, and Miss Clock summary) and emails it
+- ✅ Admin can download or email the dashboard (**Excel + PDF**, with full HTML summary & Miss Clock alert) for any month to any address from the admin page
 
 ---
 
 ### Attendance & Working Hours Rules
 
 #### 1. Clock In/Out Interlock & 15-second Debounce Protection
-- **Alternating Interlock**: Staff must Clock In before Clocking Out. Double-clocking the same action is prevented.
+- **Alternating Interlock**: Staff must Clock In before Clocking Out. Double-clocking the same action or clocking out without an initial Clock In is prevented.
 - **15-second Debounce Protection**: Once clocked in, clocking out is disabled for 15 seconds to prevent accidental double-clicks or lag-induced early exits.
 
-#### 2. 14-Hour Auto Clock-Out & Employee Alert
+#### 2. GPS Geofence (Clock In Only)
+- **Clock In Verification**: When `location_required = 'true'`, Clock In requires fresh GPS coordinates (`maximumAge: 0`) within the configured radius (default **5 km** from the company site), enforced server-side via Haversine distance. If indoor satellite lock times out, the browser automatically falls back to Wi-Fi/cell positioning.
+- **Clock Out Unrestricted**: Clock Out never prompts for GPS and has no distance restriction.
+- **Admin Controls**: Update coordinates/radius with `admin_set_location(pin, lat, lng, label, radius_km)` or toggle enforcement via `settings.location_required` (`'true'` / `'false'`).
+
+#### 3. 14-Hour Auto Clock-Out & Employee Alert
 - **Auto Clock-out**: If an employee forgets to clock out, the system automatically inserts a clock-out record after 14 hours.
 - **Recorded Time**: Clock-out time is recorded as `Clock-In Time + 14 hours`.
 - **Note**: Tagged with `auto clock-out (14h limit)`.
 - **Next-day Alert**: When entering their Staff ID next day, a prominent yellow warning banner (`⚠️ Attendance Alert`) appears, reminding them to contact an admin to update their exact leaving time. Clock In is allowed and not blocked.
-- **Alert Dismissal**: Once an admin edits the record, the warning banner disappears.
+- **Alert Dismissal**: Once an admin edits the record, the warning banner and `Miss Clock` flag automatically clear.
 
-#### 3. Working Hours & OT Calculation (with OT Freeze Protection)
+#### 4. `Miss Clock` Flagging & Working Hours / OT Calculation
 - **Rest Time Deduction**: Shifts lasting 5 hours or more have 1 hour deducted for meals/rest; shifts under 5 hours have no deduction.
 - **Working Hours (WH)**: Up to 8.0 hours of net time.
 - **Overtime (OT)**: Beyond 8 hours, rounded down in 30-minute (0.5h) units.
-- **OT Freeze Protection**: For unverified 14h auto clock-outs, **OT is frozen to 0.0 hours** to prevent accidental excess overtime payout. Actual OT is only calculated after an admin verifies and edits the record.
+- **Automatic `Miss Clock` Exclusion** (highlighted in red `#FEE2E2` / `#B91C1C` across Admin Records, Raw Export, Excel, PDF & Email):
+  - **Unverified 14h Auto Clock-Out** (`note` contains `auto clock-out` and not `edited`): Clock Out, WH, and OT display **`Miss Clock`** and are excluded from totals until verified/edited by an admin.
+  - **Missing Clock Out** (followed by another Clock In, or open > 14h): Clock Out, WH, and OT display **`Miss Clock`** and are excluded from totals.
+  - **Missing Clock In** (orphan Clock Out with no matching Clock In within 20h): Clock In, WH, and OT display **`Miss Clock`** on that Clock Out's date (never silently dropped) and are excluded from totals.
+  - **Currently On Shift** (latest Clock In < 14h): Clock Out, WH, and OT display **`NA`** (not flagged as `Miss Clock`).
+  - **Verified / Edited**: Once edited or backfilled into a valid pair, `Miss Clock` disappears and normal WH & OT are calculated.
 
-#### 4. Night Shift Pairing & Midnight Cutoff
+#### 5. Night Shift Pairing & Midnight Cutoff
 - **Attribution Day**: Clocking in before 23:59 belongs to the current calendar day.
-- **Overnight Pairing**: A clock-out occurring within 16 hours of an open clock-in from the previous day is paired with that night shift, even if auto clock-out triggers the next afternoon (e.g. 12:30 PM). Missing punches (NA) are completely eliminated.
+- **Chronological Overnight Pairing**: In → Out punches are paired chronologically per employee (up to 20 hours span) and attributed to the Clock In date, preventing cross-month or orphan morning clock-outs from interfering with night shifts.
 
 ---
 
@@ -158,21 +167,21 @@ add each one (names must match exactly):
    **⬇ Export Dashboard (Excel)** for the attendance summary (days present,
    daily in/out times, working hours & OT hours), or type any email address
    and **✉ Send** to email it.
-7. **📍 Out-of-Range Check-ins** (currently disabled) — when location tracking
-   is enabled, lists every check-in made outside the 5 km radius around the
-   company location, with Excel export and per-record GPS correction
+7. **📍 Out-of-Range Check-ins** — lists Clock In records outside the configured radius (default 5 km; Clock Out is unrestricted), with Excel export and per-record GPS correction
    (**📍 Use company location** fills in the company coordinates in one tap).
-8. On the **1st of each month at 08:30 (MYT)** the monthly report is generated
+8. On the **1st of each month at 08:15 (MYT)** the monthly report (Excel + PDF) is generated
    and emailed automatically — no action needed.
 
 #### One-time setup (admin)
 
-- **Company location** is set once and treated as fixed — the admin page shows
-  it but has no button to change it. Set it in the Supabase SQL Editor:
+- **Company location & geofence radius** — set or adjust in the Supabase SQL Editor:
   ```sql
-  select admin_set_location('YOUR_ADMIN_PIN', 1.6183056, 103.52175, 'Company');
+  -- Set coordinates, label, and optional radius (km, default 5)
+  select admin_set_location('YOUR_ADMIN_PIN', 1.6183056, 103.52175, 'Company', 5);
+
+  -- Toggle Clock In geofence enforcement ('true' to enable, 'false' to pause)
+  update settings set value = 'true' where key = 'location_required';
   ```
-  (Only used when location tracking is enabled.)
 - **Admin PIN** is set in Step 1 of Deployment above; change it any time with:
   ```sql
   update settings set value = 'new-pin' where key = 'admin_pin';
@@ -241,11 +250,13 @@ clock-in-cloud/
 
 - ✅ 打卡 / 下班打卡（输入工号，名字自动显示）
 - ✅ 🟢 **On-site now 在岗看板** —— 显示当前谁已打卡在岗（只显示名字，每分钟自动刷新），方便知道谁在、找谁
-- ✅ 管理页：查看全部记录、加 / 改员工、**补打卡**、导出 Excel
+- ✅ 📊 **Live Shift Coverage 排班看板（`coverage.html`）** —— 公开只读排班与升级联系人看板，自动按 `IDL > DL` + 优先级指定 Shift Lead，支持一键复制 Teams 表格
+- ✅ 📍 **GPS 定位地理围栏（仅限制 Clock In）** —— 上班打卡强制验证新鲜 GPS 位置必须在公司 **5 km** 范围内（室内自动由高精度 GPS 降级至 Wi-Fi/基站定位）；**下班打卡（Clock Out）完全不限距离、不弹定位窗**
+- ✅ 管理页：查看全部记录、加 / 改员工、**补打卡**、**⚠️ Missed Punches 异常核查**、**📍 Out-of-Range Check-ins**、导出 Excel + PDF
+- ✅ **`Miss Clock` 全链路红底标示** —— 未核实的 14h 自动下班、缺下班卡、缺上班卡在管理后台记录、原始导出（`Status` 栏）、Excel Dashboard（含 `Summary` 分页）、PDF Dashboard 及 Email 报表（含顶部 `⚠️ Miss Clock Alert` 警告块）中统一标红显示 `Miss Clock` 且不计入总工时/OT
 - ✅ 支持夜班（比如晚上 8 点上班 → 凌晨 5 点下班，算同一天）
-- ✅ 每月 1 号早上 08:30（马来西亚时间）自动生成考勤报表（出勤天数 + 每天上下班时间、工作小时和 OT 小时 Excel）并发邮件
-- ✅ 管理员可以在管理页把任意月份的报表用邮件发到任意邮箱
-- ⏸️ 位置追踪（**目前已停用**）：开启时，每次打卡记录员工 GPS 坐标；管理页标出公司位置 5km 半径外的打卡，显示员工资料、时间、距离和坐标（点坐标进 Google Maps），可导出 Excel；管理员可修正超范围记录的 GPS 位置
+- ✅ 每月 1 号早上 **08:15（马来西亚时间）**自动生成考勤报表（**Excel + PDF 双附件**，含出勤天数、Miss Clock 统计、每天上下班时间、工作小时和 OT）并发邮件
+- ✅ 管理员可以在管理页下载或发邮件发送任意月份的 **Excel + PDF** 报表（含完整 HTML 汇总与 Miss Clock 警告）到任意邮箱
 
 ---
 
@@ -332,19 +343,20 @@ clock-in-cloud/
 6. **📊 Monthly dashboard**（在 Check All Records 里面）—— 选月份，
    按 **⬇ Export Dashboard (Excel)** 下载考勤汇总（出勤天数、每天上下班时间、工作小时和 OT 小时），
    或输入任意邮箱按 **✉ Send** 发邮件。
-7. **📍 Out-of-Range Check-ins**（目前已停用）—— 开启位置追踪后，
-   列出公司位置 5km 半径外的打卡，可导出 Excel，可逐条修正 GPS 位置
+7. **📍 Out-of-Range Check-ins** —— 列出公司位置规定半径（默认 5 km）外的 **Clock In** 打卡记录（Clock Out 不限制），支持导出 Excel 与逐条修正 GPS 位置
    （**📍 Use company location** 一键填入公司坐标）。
-8. **每月 1 号早上 08:30（马来西亚时间）**自动生成并发月报邮件，不用管。
+8. **每月 1 号早上 08:15（马来西亚时间）**自动生成并发月报邮件（Excel + PDF），不用管。
 
 #### 一次性设置（管理员）
 
-- **公司位置**只设一次，视为固定 —— 管理页只显示，没有改的按钮。
-  在 Supabase SQL Editor 里设：
+- **公司位置与地理围栏半径** —— 在 Supabase SQL Editor 里设置或调整：
   ```sql
-  select admin_set_location('YOUR_ADMIN_PIN', 1.6183056, 103.52175, 'Company');
+  -- 设置公司坐标、标签与半径（km，默认 5）
+  select admin_set_location('YOUR_ADMIN_PIN', 1.6183056, 103.52175, 'Company', 5);
+
+  -- 开启或暂停 Clock In 定位限制（'true' 启用 / 'false' 暂停）
+  update settings set value = 'true' where key = 'location_required';
   ```
-  （只在开启位置追踪时用。）
 - **管理员 PIN** 在部署第 1 步设；随时改：
   ```sql
   update settings set value = 'new-pin' where key = 'admin_pin';
@@ -388,22 +400,31 @@ clock-in-cloud/
 ### 考勤打卡与工时业务规则（Attendance Rules & Calculation Policy）
 
 #### 1. 打卡交替互锁与防连击保护 (Interlock & Debounce Protection)
-- **交替互锁**：员工必须先 Clock In 才能 Clock Out。处于已上班状态无法再次点 In，处于已下班状态无法再次点 Out。
+- **交替互锁**：员工必须先 Clock In 才能 Clock Out。禁止连续两次同方向打卡，也禁止无上班卡直接 Clock Out。
 - **15 秒防连击保护**：员工打上班卡后，15 秒内不允许点击下班打卡，避免因网络卡顿或手抖连击导致秒退。
 
-#### 2. 14 小时超时自动下班机制 (14h Auto Clock-out)
+#### 2. GPS 定位围栏（仅限制 Clock In，Clock Out 不限制）
+- **上班打卡强制定位**：当数据库 `location_required = 'true'` 时，Clock In 必须通过 `https://` 获取实时位置（`maximumAge: 0`），并在服务端校验距公司坐标不超过设定半径（默认 **5 km**）；厂房室内卫星超时会自动降级至 Wi-Fi / 基站定位。
+- **下班打卡完全不限制**：Clock Out 不弹定位权限窗，任何地点均可直接打卡下班。
+
+#### 3. 14 小时超时自动下班机制 (14h Auto Clock-out)
 - **触发条件**：员工打上班卡后忘记下班，当跨度超过 14 小时，系统自动插入下班卡。
 - **记录时间**：严格记录为 `上班时间 + 14小时`。
 - **备注标记**：自动写入备注 `auto clock-out (14h limit)`。
 - **次日打卡提醒**：员工第二天输入工号时，前端弹出醒目英文警告横幅（`Attendance Alert`），提醒联系管理员核实离开时间；员工点击 Clock In 正常放行，绝不卡死。
-- **警告解除**：管理员在后台核实并点击 Edit 修改实际时间后，员工打卡界面的警告横幅自动消失。
+- **警告解除**：管理员在后台核实并点击 Edit 修改实际时间后，警告横幅与 `Miss Clock` 标记自动消除。
 
-#### 3. 工时与加班计算（含 Auto 14h OT 冻结保护）
+#### 4. `Miss Clock` 异常标示与工时/加班计算
 - **休息扣除**：班次总跨度（Span）满 5 小时扣除 1 小时用餐休息；不满 5 小时不扣除休息时间。
 - **正常出勤工时（WH）**：净工时前 8 小时为正常工时（上限 8.0 小时）。
 - **加班工时（OT）**：超出 8 小时的部分，以 30 分钟（0.5 小时）为最小单位向下取整（不足 30 分钟不计加班）。
-- **OT 冻结保护**：凡属于未核实的 14 小时自动下班记录，**加班工时强制冻结为 0.0 小时**（防错算多发加班费）；待管理员在后台核实修改后方可释放真实加班工时。
+- **`Miss Clock` 统一标红（红底 `#FEE2E2` + 粗体红字 `#B91C1C`）并暂不计入总工时/OT**：
+  - **未核实的 14h 自动下班**：Clock Out、WH、OT 均标示 `Miss Clock`，不计入汇总，直至管理员 Edit 核实。
+  - **缺打下班卡**（下一笔又打 In，或 In 超过 14 小时仍未下班）：Clock Out、WH、OT 均标示 `Miss Clock`。
+  - **缺打上班卡**（孤立 Out，前 20 小时内无配对 In）：Clock In、WH、OT 均标示 `Miss Clock` 并归属在该 Out 所在日期（绝不静默丢弃）。
+  - **正在上班中**（最新 In 未满 14 小时）：Clock Out、WH、OT 显示 `NA`，不误判为 `Miss Clock`。
+  - **管理员修改 / 补卡后**：`Miss Clock` 自动消除并恢复正常 WH 与 OT 计算。
 
-#### 4. 夜班跨午夜与稳固归并规则 (Night Shift Pairing)
+#### 5. 夜班跨午夜与按时间轴归并规则 (Night Shift Pairing)
 - **归属日判定**：员工在当天 23:59 之前打卡上班，均归入当天考勤。
-- **跨日成对归并**：下班卡与前一天未结清的上班卡若间隔在 16 小时以内，无论次日何时打卡（包括次日 12:30 触发的自动下班），均稳固归属于前一天的夜班，绝不割裂成两天碎卡，彻底消除 Missing Punch (NA)。
+- **按时间轴成对归并**：先对每位员工的所有打卡记录按真实时间排序并配对 `In → Out`（跨度 20 小时内），再按上班卡（In）所在日期归入考勤表，彻底避免跨月或孤立早班下班卡干扰夜班记录。

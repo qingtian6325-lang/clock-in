@@ -329,6 +329,19 @@
     margin-bottom: 14px;
   }
 
+  .loc-notice {
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(239, 246, 255, 0.92);
+    border: 1px solid #bfdbfe;
+    color: #1e40af;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    line-height: 1.45;
+  }
+
   .foot {
     text-align: center;
     margin-top: 20px;
@@ -397,6 +410,8 @@
   <div class="msg" id="msg"></div>
 </div>
 
+<div id="locNotice" class="loc-notice hidden"></div>
+
 <div class="card onsite">
   <div class="onsite-head">🟢 <span id="onsiteTitle">On-site now</span></div>
   <div id="onsiteList" class="onsite-list"><span class="dim">Loading…</span></div>
@@ -415,8 +430,9 @@
 <script>
 const CFG = window.APP_CONFIG || {};
 const TZ = 'Asia/Kuala_Lumpur';
-// Location capture on clock in/out (GPS). Set false to disable.
-const LOCATION_ENABLED = false;
+// Location verification on Clock In (GPS geofence). Clock Out is unrestricted.
+const LOCATION_ENABLED = true;
+let locationPolicy = { required: true, radius_km: 5, clock_in_only: true };
 // Staff ID -> custom background image (in docs/). Uppercase IDs.
 // Example: 'YM2608209': 'bg-jinghao.jpg',
 const STAFF_BG = {
@@ -463,6 +479,33 @@ function cfgOk() {
   return !!(CFG.SUPABASE_URL && !CFG.SUPABASE_URL.includes('your-project'));
 }
 
+function updateLocationNotice() {
+  const el = document.getElementById('locNotice');
+  if (!el) return;
+  if (LOCATION_ENABLED && locationPolicy.required) {
+    el.textContent = `📍 Clock In requires GPS within ${locationPolicy.radius_km} km of designated site (Clock Out unrestricted)`;
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+async function loadLocationPolicy() {
+  updateLocationNotice();
+  if (!sb || !LOCATION_ENABLED) return;
+  try {
+    const { data, error } = await sb.rpc('location_policy');
+    if (!error && data && data.ok) {
+      locationPolicy = {
+        required: data.required !== false,
+        radius_km: Number(data.radius_km) > 0 ? Number(data.radius_km) : 5,
+        clock_in_only: data.clock_in_only !== false
+      };
+      updateLocationNotice();
+    }
+  } catch (e) { /* keep default policy */ }
+}
+
 // DB init is wrapped so the live clock keeps running even if it fails
 (function initDb() {
   if (!cfgOk()) { showWarn(); return; }  // default text = not configured
@@ -473,6 +516,7 @@ function cfgOk() {
     showWarn('⚠️ Failed to start the database library. Please refresh the page.');
   }
 })();
+loadLocationPolicy();
 refreshOnsite();
 
 // Live clock
@@ -564,21 +608,46 @@ async function doClock(action) {
   if (!sb) return;
   if (!currentEmpId) { say('Please enter a valid staff ID first', false); return; }
   setClockBusy(true);
-  if (LOCATION_ENABLED) say('📍 Getting your location…', null);
-  const loc = LOCATION_ENABLED ? await getPosition() : null;
-  const { data, error } = await sb.rpc('clock',
-    { p_emp_id: currentEmpId, p_action: action,
-      p_lat: loc ? loc.lat : null, p_lng: loc ? loc.lng : null });
-  setClockBusy(false);
-  if (error) { say('❌ Network error, please try again', false); return; }
-  let text = (data.ok ? '✅ ' : '❌ ') + data.msg + (data.ts ? ` (${fmt(data.ts)})` : '');
-  if (LOCATION_ENABLED && data.ok && !loc) text += ' — ⚠️ location not captured';
-  if (action === 'in' && lastWasAutoOut && data.ok) {
-    text += ' (⚠️ You forgot to clock out last time. Please contact admin to verify!)';
+  try {
+    let lat = null;
+    let lng = null;
+    // Only Clock In checks GPS location; Clock Out is completely unrestricted
+    if (action === 'in' && LOCATION_ENABLED && locationPolicy.required) {
+      say('📍 Getting your location…', null);
+      const loc = await getPosition();
+      if (!loc.ok) {
+        say(loc.error, false);
+        return;
+      }
+      lat = loc.lat;
+      lng = loc.lng;
+    }
+
+    const { data, error } = await sb.rpc('clock', {
+      p_emp_id: currentEmpId,
+      p_action: action,
+      p_lat: lat,
+      p_lng: lng
+    });
+    if (error || !data) {
+      say('❌ Network error, please try again', false);
+      return;
+    }
+    let text = (data.ok ? '✅ ' : '❌ ') + data.msg + (data.ts ? ` (${fmt(data.ts)})` : '');
+    if (data.ok && action === 'in' && data.distance_km != null && isFinite(Number(data.distance_km))) {
+      text += ` · 📍 ${Number(data.distance_km).toFixed(2)} km from site`;
+    }
+    if (action === 'in' && lastWasAutoOut && data.ok) {
+      text += ' (⚠️ You forgot to clock out last time. Please contact admin to verify!)';
+    }
+    say(text, data.ok);
+    updateStatus();
+    refreshOnsite();
+  } catch (e) {
+    say('❌ Network error, please try again', false);
+  } finally {
+    setClockBusy(false);
   }
-  say(text, data.ok);
-  updateStatus();
-  refreshOnsite();
 }
 
 function setClockBusy(busy) {
@@ -586,19 +655,56 @@ function setClockBusy(busy) {
   document.getElementById('btnOut').disabled = busy;
 }
 
-// GPS position for the clock record (null if unavailable/denied)
-function getPosition() {
-  return new Promise((resolve) => {
-    if (!navigator.geolocation) { resolve(null); return; }
-    let done = false;
-    const finish = (v) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
-    const timer = setTimeout(() => finish(null), 10000);
-    navigator.geolocation.getCurrentPosition(
-      pos => finish({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-      () => finish(null),
-      { enableHighAccuracy: true, timeout: 9000, maximumAge: 60000 }
-    );
+function requestGeolocation(options) {
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
   });
+}
+
+// Two-stage fresh GPS capture (maximumAge: 0) for Clock In:
+// 1. High-accuracy GPS (8s). If permission denied (code === 1), stop immediately.
+// 2. If indoors / satellite timeout (code === 2 or 3), fallback to Wi-Fi / cell tower (8s).
+async function getPosition() {
+  if (window.isSecureContext === false) {
+    return {
+      ok: false,
+      error: '❌ Location requires a secure HTTPS connection. Please open the official https:// attendance link.'
+    };
+  }
+  if (!navigator.geolocation) {
+    return {
+      ok: false,
+      error: '❌ Your browser does not support GPS/Location access.'
+    };
+  }
+
+  try {
+    const pos = await requestGeolocation({ enableHighAccuracy: true, timeout: 8000, maximumAge: 0 });
+    return { ok: true, lat: pos.coords.latitude, lng: pos.coords.longitude };
+  } catch (err) {
+    if (err && err.code === 1) {
+      return {
+        ok: false,
+        error: '❌ Location permission denied. Please allow GPS/Location access in your browser settings and try again.'
+      };
+    }
+    // Code 2 (POSITION_UNAVAILABLE) or 3 (TIMEOUT): retry with network/Wi-Fi positioning
+    try {
+      const pos2 = await requestGeolocation({ enableHighAccuracy: false, timeout: 8000, maximumAge: 0 });
+      return { ok: true, lat: pos2.coords.latitude, lng: pos2.coords.longitude };
+    } catch (err2) {
+      if (err2 && err2.code === 1) {
+        return {
+          ok: false,
+          error: '❌ Location permission denied. Please allow GPS/Location access in your browser settings and try again.'
+        };
+      }
+      return {
+        ok: false,
+        error: '❌ Could not determine your location. Please enable GPS/Location services and try again.'
+      };
+    }
+  }
 }
 
 async function updateStatus() {

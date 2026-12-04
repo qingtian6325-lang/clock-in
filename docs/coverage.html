@@ -573,22 +573,31 @@ function showCopyMsg(text, ok) {
 
 async function loadCoverage(fromUserAction) {
   if (!sb) return;
+  if (!refreshTimer) {
+    refreshTimer = setInterval(() => loadCoverage(false), 60000);
+  }
   try {
     const { data, error } = await sb.rpc('shift_coverage');
     if (error) throw error;
     if (!data || !data.ok) {
-      showCopyMsg('❌ ' + (data && data.msg || 'Failed to load coverage'), false);
+      const msg = (data && data.msg) || 'Failed to load coverage';
+      showCopyMsg('❌ ' + msg, false);
+      if (!latestPayload) {
+        document.getElementById('personnelBody').innerHTML =
+          `<tr><td colspan="3" class="empty-row">⚠️ ${escapeHtml(msg)}</td></tr>`;
+      }
       return;
     }
 
     latestPayload = computeViewModel(data);
     renderBoard(latestPayload);
-
-    if (!refreshTimer) {
-      refreshTimer = setInterval(() => loadCoverage(false), 60000);
-    }
   } catch (e) {
-    if (fromUserAction) showCopyMsg('❌ Network error, please try again', false);
+    if (fromUserAction) {
+      showCopyMsg('❌ Network error, please try again', false);
+    } else if (!latestPayload) {
+      document.getElementById('personnelBody').innerHTML =
+        '<tr><td colspan="3" class="empty-row">⚠️ Unable to load live data. Retrying automatically…</td></tr>';
+    }
   }
 }
 
@@ -629,7 +638,8 @@ function computeViewModel(data) {
   let escBackupName = 'N/A';
   let escBackupContact = '';
   if (rawBackup && rawBackup.toUpperCase() !== 'N/A') {
-    const parts = rawBackup.split(/\s*\/\s*/).map(x => x.trim()).filter(Boolean);
+    // Require spaces around " / " so Malaysian names containing A/L, A/P, S/O are never split
+    const parts = rawBackup.split(/\s+\/\s+/).map(x => x.trim()).filter(Boolean);
     if (parts.length >= 2) {
       escBackupContact = parts.pop();
       escBackupName = parts.join(' / ');

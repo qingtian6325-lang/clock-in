@@ -23,7 +23,7 @@ serve(async (req) => {
   if (req.method !== "POST") return json({ ok: false, msg: "POST only" }, 405);
 
   try {
-    const { pin, to, month, filename, file_base64, pdf_filename, pdf_base64 } = await req.json();
+    const { pin, to, month, filename, file_base64, pdf_filename, pdf_base64, html_body } = await req.json();
 
     if (!pin || !to || !month || !filename || !file_base64) {
       return json({ ok: false, msg: "Missing fields" }, 400);
@@ -34,6 +34,9 @@ serve(async (req) => {
     const totalLen = file_base64.length + (typeof pdf_base64 === "string" ? pdf_base64.length : 0);
     if (totalLen > 20 * 1024 * 1024) {
       return json({ ok: false, msg: "File too large" }, 400);
+    }
+    if (typeof html_body === "string" && html_body.length > 512 * 1024) {
+      return json({ ok: false, msg: "Email body too large" }, 400);
     }
 
     // verify admin PIN (service role bypasses RLS)
@@ -75,12 +78,15 @@ serve(async (req) => {
     }
 
     const formatNote = hasPdf ? " (Excel & PDF)" : "";
+    const emailHtml = (typeof html_body === "string" && html_body.trim())
+      ? html_body
+      : `<p>Please find attached the attendance dashboard${formatNote} for ${month}.</p>`;
     await client.send({
       from: smtpUser,
       to,
       subject: `Attendance Dashboard - ${month}`,
       content: `Please find attached the attendance dashboard${formatNote} for ${month}.`,
-      html: `<p>Please find attached the attendance dashboard${formatNote} for ${month}.</p>`,
+      html: emailHtml,
       attachments,
     });
     await client.close();
