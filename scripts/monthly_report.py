@@ -151,7 +151,8 @@ def fetch_data(year, month):
     end_utc = (datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=TZ)
                + timedelta(hours=20)).astimezone(timezone.utc)
     employees = sb_get_all("employees", {
-        "select": "id,name,staff_id,labor_type", "active": "eq.true", "order": "name",
+        "select": "id,name,staff_id,labor_type,active,lead_priority",
+        "order": "name",
     })
     records = sb_get_all("records", {
         "select": "id,employee_id,action,ts,note",
@@ -224,6 +225,8 @@ def build_dashboard(employees, records, year, month, now_utc=None):
             "name": e["name"],
             "staff_id": e.get("staff_id") or "",
             "labor_type": e.get("labor_type") or "",
+            "active": e.get("active", True),
+            "lead_priority": e["lead_priority"] if e.get("lead_priority") is not None else 999,
             "recs": [],
             "days": {},
         }
@@ -359,9 +362,14 @@ def build_dashboard(employees, records, year, month, now_utc=None):
                             total_wh += wh
                             total_ot += ot
             cells[key] = cell
+        # Include all Active employees, plus Inactive employees who had punches in this month
+        is_active = info.get("active", True)
+        if not is_active and days_present == 0:
+            continue
+        display_name = info["name"] if is_active else f"{info['name']} (inactive)"
         rows.append({
             "staff_id": info["staff_id"],
-            "name": info["name"],
+            "name": display_name,
             "labor_type": info["labor_type"],
             "cells": cells,
             "days_present": days_present,
@@ -369,9 +377,23 @@ def build_dashboard(employees, records, year, month, now_utc=None):
             "miss_dates": miss_dates,
             "total_wh": round(total_wh, 1),
             "total_ot": round(total_ot, 1),
+            "_lead_priority": info.get("lead_priority", 999),
+            "_raw_name": info["name"] or "",
         })
 
-    rows.sort(key=lambda x: x["name"])
+    def _labor_rank(lt):
+        u = (lt or "").strip().upper()
+        if u == "IDL":
+            return 0
+        if u == "DL":
+            return 1
+        return 2
+
+    # Unified sort order matching Admin Console: IDL -> DL -> OTHER, then lead_priority, then name
+    rows.sort(key=lambda x: (_labor_rank(x["labor_type"]), x["_lead_priority"], x["_raw_name"].lower(), x["_raw_name"]))
+    for r in rows:
+        r.pop("_lead_priority", None)
+        r.pop("_raw_name", None)
     return days, rows
 
 
@@ -959,7 +981,7 @@ def main():
         ],
     )
 
-    print(f"sent Excel + PDF to {REPORT_TO}: {len(employees)} employees, {len(days)} days")
+    print(f"sent Excel + PDF to {REPORT_TO}: {len(rows)} employees, {len(days)} days")
     return 0
 
 

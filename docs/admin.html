@@ -568,9 +568,10 @@
       <label style="margin-top:12px">Dashboard month &amp; Employee filter</label>
       <div class="row2">
         <input type="month" id="dashMonth">
-        <select id="dashIncludeInactive" style="max-width:240px">
+        <select id="dashIncludeInactive" style="max-width:260px">
+          <option value="smart">Active + Inactive with punches</option>
           <option value="active">Active employees only</option>
-          <option value="all">Include Inactive employees</option>
+          <option value="all">Include all Inactive employees</option>
         </select>
       </div>
       <button class="btn-blue" style="margin-top:8px" onclick="exportDashboard('both')">⬇ Download Dashboard (Excel + PDF)</button>
@@ -1629,13 +1630,28 @@ function calcHours(dIn, dOut, note) {
   return { wh: r1(wh), ot: ot };
 }
 
-function buildDashboardData(records, year, month, includeInactive, nowMsOverride) {
+function buildDashboardData(records, year, month, inactiveMode = 'smart', nowMsOverride) {
   const MYT = 8 * 3600 * 1000; // Malaysia has no DST, fixed UTC+8
   const MAX_SHIFT_MS = 20 * 3600 * 1000; // up to 20h shift span (covers 14h auto-out & long night shifts)
   const LIMIT_14H_MS = 14 * 3600 * 1000;
   const nowMs = nowMsOverride != null ? nowMsOverride : Date.now();
   const daysInMonth = new Date(year, month, 0).getDate();
-  const targetEmps = employees.filter(e => e.staff_id && (includeInactive || e.active));
+  const mode = inactiveMode === true ? 'all' : (inactiveMode === false ? 'active' : (inactiveMode || 'smart'));
+  const rankLabor = lt => {
+    const u = (lt || '').trim().toUpperCase();
+    return u === 'IDL' ? 0 : (u === 'DL' ? 1 : 2);
+  };
+  const targetEmps = employees
+    .filter(e => e.staff_id && (mode !== 'active' || e.active))
+    .slice()
+    .sort((a, b) => {
+      const la = rankLabor(a.labor_type), lb = rankLabor(b.labor_type);
+      if (la !== lb) return la - lb;
+      const pa = a.lead_priority != null ? a.lead_priority : 999;
+      const pb = b.lead_priority != null ? b.lead_priority : 999;
+      if (pa !== pb) return pa - pb;
+      return (a.name || '').localeCompare(b.name || '');
+    });
   const perEmp = {};
   targetEmps.forEach(e => { perEmp[e.staff_id] = { recs: [], days: {} }; });
   const myt = ts => new Date(new Date(ts).getTime() + MYT); // UTC getters now read MYT wall time
@@ -1732,7 +1748,8 @@ function buildDashboardData(records, year, month, includeInactive, nowMsOverride
     });
   });
 
-  return targetEmps.map(e => {
+  const result = [];
+  targetEmps.forEach(e => {
     const info = perEmp[e.staff_id];
     const cells = [];
     let days_present = 0, miss_count = 0, total_wh = 0, total_ot = 0;
@@ -1777,7 +1794,9 @@ function buildDashboardData(records, year, month, includeInactive, nowMsOverride
       }
       cells.push(cell);
     }
-    return {
+    // In 'smart' mode (default, matches monthly email): include inactive staff only if they worked this month
+    if (mode === 'smart' && !e.active && days_present === 0) return;
+    result.push({
       staff_id: e.staff_id, name: e.active ? e.name : e.name + ' (inactive)',
       labor_type: e.labor_type || '',
       cells: cells,
@@ -1786,8 +1805,9 @@ function buildDashboardData(records, year, month, includeInactive, nowMsOverride
       miss_dates: miss_dates,
       total_wh: Math.round(total_wh * 10) / 10,
       total_ot: Math.round(total_ot * 10) / 10
-    };
+    });
   });
+  return result;
 }
 
 async function buildDashboardXlsx(rows, year, month) {
@@ -2485,8 +2505,8 @@ async function sendDashboard() {
     adminFullLoaded = true;
     syncMissedState(adminData);
     renderRecords();
-    const includeInactive = document.getElementById('dashIncludeInactive').value === 'all';
-    const rows = buildDashboardData(adminData, year, month, includeInactive);
+    const inactiveMode = document.getElementById('dashIncludeInactive').value;
+    const rows = buildDashboardData(adminData, year, month, inactiveMode);
     const title = 'Attendance Dashboard - ' +
       new Date(year, month - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
     const html_body = buildDashboardEmailHtml(title, rows);
@@ -2537,8 +2557,8 @@ async function exportDashboard(mode = 'both') {
     adminFullLoaded = true;
     syncMissedState(adminData);
     renderRecords();
-    const includeInactive = document.getElementById('dashIncludeInactive').value === 'all';
-    const rows = buildDashboardData(adminData, year, month, includeInactive);
+    const inactiveMode = document.getElementById('dashIncludeInactive').value;
+    const rows = buildDashboardData(adminData, year, month, inactiveMode);
 
     if (mode === 'xlsx') {
       await writeDashboardXlsx(rows, year, month);
